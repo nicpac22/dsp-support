@@ -41,15 +41,13 @@
 //    -DDISABLE_SSE
 //    -DDISABLE_SIMD (disables all branches, uses single-element "for" loops)
 //
-//  Independently, polToCartRad and the complex exponentials use the Intel
+//  Independently, polToCart and the complex exponentials use the Intel
 //  Short Vector Math Library (SVML) for their sine/cosine of radians on the
 //  AVX512 and AVX2 paths when it is available, otherwise they use the SIMD
 //  versions in evm_trig.h, which are slightly less accurate (up to 1.6-3.3
 //  ulp vs. 0.6-0.9 ulp).  Their AVX versions always use evm_trig.h, which
-//  is faster there than SVML's AVX sine/cosine.
-//  polToCart (phase in cycles) always uses evm_trig.h, which is faster than
-//  SVML and much more accurate for large phases.  The atan2 of cartToPol,
-//  cartToPolRad and the arctangents (atan2, multcatan2) always comes from
+//  is faster there than SVML's AVX sine/cosine.  The atan2 of cartToPol and
+//  the arctangents (atan2, multcatan2) always comes from
 //  evm_trig.h too: with icpx's default -fp-model=fast, SVML's atan2 is no
 //  more accurate (2.4-3.4 ulp vs. 2.24 ulp), only 5-10% faster on clean data
 //  with AVX512/AVX2 (and slower with AVX), and much slower on some data,
@@ -317,12 +315,9 @@
 //    cnvrtInt32ToFloat = convert signed 32-bit integers to 32-bit floats
 //    polToCart = convert a buffer of complex values or separate buffers of
 //        magnitude and phase from polar to cartesian coordinate system,
-//        phase in cycles
-//    polToCartRad = same as polToCart, phase in radians
-//    polToCarts = same as polToCart, with a scale factor applied to the phase
+//        phase in radians
 //    cartToPol = convert a buffer of complex values from cartesian to polar
-//        coordinate system, phase in cycles
-//    cartToPolRad = same as cartToPol, phase in radians
+//        coordinate system, phase in radians
 //
 //  Exponential/Logarithmic:
 //    exp = compute the natural exponent of each element of an input buffer
@@ -370,14 +365,13 @@
 //    agc = run an automatic gain control over an input buffer, adaptively
 //        adjusting its magnitude squared to try and maintain a constant value
 //    meanStddev = compute a running mean and standard deviation of a buffer
-//        using an exponential averager and reciprocal square root
-//        approximation for standard deviation
+//        using an exponential averager
 //    meanStddevSum = same as meanStddev but sum the mean and standard
 //        deviation on each sample, with standard deviation multiplied by a
 //        constant (mean+K*stddev), intended for computing thresholds on a
 //        per-sample basis based on number of standard deviations above the mean 
 //    snrCnvrt = converts a normalized correlation quality metric to an SNR
-//        approximation by compyting in[i]/max(1-in[i], eps) using a reciprocal
+//        approximation by computing in[i]/max(1-in[i], eps) using a reciprocal
 //        approximation
 //
 //  Important notes on speed/accuracy:
@@ -409,6 +403,14 @@
 //       gives exactly 0) and larger ones give INF with AVX/AVX2 or NaN with
 //       AVX512 due to computing |in|^2 first then computing the magnitude from
 //       that.
+//    5. The exponential averagers of agc, meanStddev and meanStddevSum are
+//       computed a whole SIMD register at a time (a prefix scan, with the
+//       average carried from one register to the next), so their results can
+//       differ in the last bits from the default versions, which compute one
+//       element at a time.  In single precision either can be off by about
+//       6e-8/(1-expCoeff) of the size of the average.  The AGC gains use a
+//       fast reciprocal square root approximation (relative error up to about
+//       6e-5 with AVX512 and 4e-4 with AVX/AVX2).
 //  
 //  Important Compiler-dependent notes (most users will not care about this,
 //  but here it is anyway):
@@ -1988,9 +1990,8 @@ namespace EVM
       float * const out, float &minOut, float &maxOut, const bool noInit);
 
   // Convert a buffer of complex values from polar (mag, phase) to cartesian
-  // (x, y) coordinate system.  Phase is expected to be in cycles, output
-  // buffer may be same as input buffer.  Whole cycles are removed from the
-  // phase, so large phases keep their accuracy.
+  // (x, y) coordinate system.  Phase is expected to be in radians, output
+  // buffer may be same as input buffer.
   //    in = input buffer of polar coordinates to convert
   //    len = number of elements to process
   //    out = output buffer of cartesian coordinates
@@ -2000,68 +2001,19 @@ namespace EVM
   // as separate input buffers, output buffer may be the same as either
   // input
   //    mag = magnitude of polar to convert
-  //    phase = phase in cycles of polar to convert
+  //    phase = phase in radians of polar to convert
   //    len = number of elements to process
   //    out = output buffer of cartesian coordinates
   inline void polToCart(float const * const mag, float const * const phase,
       const int len, complex<float> * const out);
-
-  // Convert a buffer of complex values from polar (mag, phase) to cartesian
-  // (x, y) coordinate system.  Phase is expected to be in radians, output
-  // buffer may be same as input buffer.
-  //    in = input buffer of polar coordinates to convert
-  //    len = number of elements to process
-  //    out = output buffer of cartesian coordinates
-  inline void polToCartRad(complex<float> const * const in, const int len,
-      complex<float> * const out);
-  // Overloaded method that accepts magnitude and phase of polar coordinates
-  // as separate input buffers, output buffer may be the same as either
-  // input
-  //    mag = magnitude of polar to convert
-  //    phase = phase in radians of polar to convert
-  //    len = number of elements to process
-  //    out = output buffer of cartesian coordinates
-  inline void polToCartRad(float const * const mag, float const * const phase,
-      const int len, complex<float> * const out);
   
-  // Convert a buffer of complex values from polar (mag, phase) to cartesian
-  // (x, y) coordinate system with a scale factor applied to phase prior to
-  // conversion.  Phase is expected to be in cycles, output buffer may be same
-  // as input buffer.  Whole cycles are removed from the phase, so large phases
-  // keep their accuracy.
-  //    in = input buffer of polar coordinates to convert
-  //    len = number of elements to process
-  //    scale = scale factor to apply to phase
-  //    out = output buffer of cartesian coordinates
-  inline void polToCarts(complex<float> const * const in, const int len,
-      const float scale, complex<float> * const out);
-  // Overloaded method that accepts magnitude and phase of polar coordinates
-  // as separate input buffers, output buffer may be the same as either
-  // input
-  //    mag = magnitude of polar to convert
-  //    phase = phase in cycles of polar to convert
-  //    len = number of elements to process
-  //    scale = scale factor to apply to phase
-  //    out = output buffer of cartesian coordinates
-  inline void polToCarts(float const * const mag, float const * const phase,
-      const int len, const float scale, complex<float> * const out);
-  
-  // Convert a buffer of complex values from cartesian (x, y) to polar
-  // (mag, phase) coordinate system, returned phase is in cycles, output
-  // buffer may be same as input buffer.
-  //    in = input buffer of cartesian coordinates to convert
-  //    len = number of elements to process
-  //    out = output buffer of polar coordinates
-  inline void cartToPol(complex<float> const * const in, const int len,
-      complex<float> * const out);
-
   // Convert a buffer of complex values from cartesian (x, y) to polar
   // (mag, phase) coordinate system, returned phase is in radians, output
   // buffer may be same as input buffer.
   //    in = input buffer of cartesian coordinates to convert
   //    len = number of elements to process
   //    out = output buffer of polar coordinates
-  inline void cartToPolRad(complex<float> const * const in, const int len,
+  inline void cartToPol(complex<float> const * const in, const int len,
       complex<float> * const out);
   
   //=========================//
@@ -2155,9 +2107,9 @@ namespace EVM
   inline double fmmod(float const * const in, const int len,
       const double phscale, const double phstart, const double phincr,
       complex<float> * const out);
-  //double fmmod(double const * const in, const int len, const double phscale,
-  //    const double phstart, const double phincr,
-  //    complex<float> * const out);
+  inline double fmmod(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out);
   
   // Same as fmmod with a static scale factor applied to the FM-modulated
   // output
@@ -2170,6 +2122,9 @@ namespace EVM
   //    out = scaled output buffer of FM-modulated data
   //    scale = scale factor to apply to output
   inline double fmmods(float const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out, const float scale);
+  inline double fmmods(double const * const in, const int len,
       const double phscale, const double phstart, const double phincr,
       complex<float> * const out, const float scale);
 
@@ -2344,7 +2299,7 @@ namespace EVM
       complex<float> * const phOut);
   
   // Implements a Fs/2 frequency shift (where Fs is the sampling rate) for
-  // complex data
+  // complex data by negating every other sample.
   //    in = input buffer to apply frequency shift to
   //    len = number of elements to process
   //    out = output buffer of shifted data
@@ -2356,43 +2311,148 @@ namespace EVM
 
   // Run an automatic gain control over an input buffer, adaptively adjusting
   // its magnitude squared to keep it as close to the specified constant value
-  // as possible.
+  // as possible.  Uses an exponential averager to compute average magnitude
+  // squared of the input data and a fast reciprocal square root approximation
+  // to compute the gain from the average magnitude squared.  Output buffer may
+  // be the same as input buffer.
   //    in = input buffer of values to apply AGC to
   //    len = number of values to process
-  //    init = initial gain to apply (returned value from previous call or 1
-  //        if this is the first call)
-  //    desired = desired average magnitude squared value to achieve
   //    out = output buffer of values after AGC applied
-  //    EVM::agc = initial gain to apply to next input buffer
-  inline float agc(float const * const in, const int len, const float init,
-      const float desired, float * const out);
-  inline float agc(complex<float> const * const in, const int len,
-      const float init, const float desired, complex<float> * const out);
+  //    initAvg = initial value of the average magnitude squared, at end of
+  //        processing will be set to the final value of the average which
+  //        should be the initial value for the next call
+  //    desiredAvg = desired average magnitude squared value to achieve with AGC
+  //    expCoeff =  exponential averaging coefficient for magnitude squared,
+  //        this value is multiplied by the running average while 1-expCoeff is
+  //        multiplied by each new value to compute the running average
+  //    eps = small value to compare with average magnitude squared to avoid 0
+  //        or negative values in the reciprocal square root approximation
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff,
+      const float eps);
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps);
+  // Overloaded functions which set eps=0.0 (icpx does not allow default
+  // values on multiversioned functions)
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff);
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff);
   // Overloaded methods that also output the gain values applied
   //    in = input buffer of values to apply AGC to
   //    len = number of values to process
-  //    init = initial gain to apply (returned value from previous call or 1
-  //        if this is the first call)
-  //    desired = desired average magnitude squared value to achieve
   //    out = output buffer of values after AGC applied
-  //    gains = output buffer of gain values applied
-  //    EVM::agc = initial gain to apply to next input buffer
-  inline float agc(float const * const in, const int len, const float init,
-      const float desired, float * const out, float * const gains);
-  inline float agc(complex<float> const * const in, const int len,
-      const float init, const float desired, complex<float> * const out,
-      float * const gains);
+  //    gains = gain values applied to input
+  //    initAvg = initial value of the average magnitude squared, at end of
+  //        processing will be set to the final value of the average which
+  //        should be the initial value for the next call
+  //    desiredAvg = desired average magnitude squared value to achieve with AGC
+  //    expCoeff =  exponential averaging coefficient for magnitude squared,
+  //        this value is multiplied by the running average while 1-expCoeff is
+  //        multiplied by each new value to compute the running average
+  //    eps = small value to compare with average magnitude squared to avoid 0
+  //        or negative values in the reciprocal square root approximation
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps);
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff, const float eps);
+  // Overloaded functions which set eps=0.0 (icpx does not allow default
+  // values on multiversioned functions)
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff);
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff);
+
+  // Compute the running average mean and standard deviation of the samples in
+  // a real valued buffer.  The running mean and variance are computed using
+  // an exponential averager, then the standard deviation is computed from the
+  // variance using a square root (as fast as an approximation).  An initial
+  // value for the mean and variance can be provided and will be updated after
+  // processing to reflect the current running averager (i.e. the initial mean
+  // and variance that should be provided on the next call).  Either output
+  // buffer (mean or stddev) may be the same as the input buffer.
+  //    in = input buffer to compute running mean and standard deviation of
+  //    len = number of elements to process
+  //    mean = running mean at each sample
+  //    stddev = running standard deviation at each sample
+  //    initMean = initial value for mean, will be updated to hold final value
+  //        of the running average for use as the initial value on the next
+  //        call
+  //    initVar = initial value for the variance, will be updated to hold the
+  //        final value of the running average variance for use as the initial
+  //        value on the next call
+  //    expCoeff = exponential averaging coefficient for mean and variance,
+  //        this value is multiplied by the running average of each while
+  //        1-expCoeff is multiplied by each new value to compute the running
+  //        average
+  //    eps = a small value to compare with variance to avoid negative
+  //        values when computing the square root for the standard deviation
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff, const float eps);
+  // Overloaded function which sets eps=0.0 (icpx does not allow default
+  // values on multiversioned functions)
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff);
+
+  // Compute the running average mean and standard deviation of the samples in
+  // a real valued buffer then sum the mean and standard deviation with
+  // standard deviation multiplied by a scale factor (i.e. out = mean+K*stddev).
+  // Intended to be used for computing thresholds based on number of standard
+  // deviations above the mean.  The running mean and variance are computed
+  // using an exponential averager, then the standard deviation is computed
+  // from the variance using a square root (as fast as an approximation).  An
+  // initial value for the mean and variance can be provided and will be
+  // updated after processing to reflect the current running averager (i.e. the
+  // initial mean and variance that should be provided on the next call).  The
+  // output buffer may be the same as the input buffer.
+  //    in = input buffer to compute running mean and standard deviation of
+  //    len = number of elements to process
+  //    out = output mean+scale*stddev
+  //    initMean = initial value for mean, will be updated to hold final value
+  //        of the running average for use as the initial value on the next
+  //        call
+  //    initVar = initial value for the variance, will be updated to hold the
+  //        final value of the running average variance for use as the initial
+  //        value on the next call
+  //    expCoeff = exponential averaging coefficient for mean and variance,
+  //        this value is multiplied by the running average of each while
+  //        1-expCoeff is multiplied by each new value to compute the running
+  //        average
+  //    scale = scale factor for stddev when adding to mean
+  //    eps = a small value to compare with variance to avoid negative
+  //        values when computing the square root for the standard deviation
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale, const float eps);
+  // Overloaded functions which set eps=0.0, and scale=1.0 and eps=0.0 (icpx
+  // does not allow default values on multiversioned functions)
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale);
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff);
   
-//    meanStddev = compute a running mean and standard deviation of a buffer
-//        using using an exponential averager and reciprocal square root
-//        approximation for standard deviation
-//    meanStddevSum = same as meanStddev but sum the mean and standard
-//        deviation on each sample, with standard deviation multiplied by a
-//        constant (mean+K*stddev), intended for computing thresholds on a
-//        per-sample basis based on number of standard deviations above the mean 
-//    snrCnvrt = converts a normalized correlation quality metric to an SNR
-//        approximation by compyting in[i]/max(1-in[i], eps) using a reciprocal
-//        approximation
+  // Convert a normalized correlation quality metric to an SNR approximation by
+  // computing in[i]/max(1-in[i], eps) using a fast reciprocal approximation
+  //    in = data to convert
+  //    len = number of elements to process
+  //    out = converted data
+  //    eps = small value to compare with 1-x to avoid divide by 0 or negative
+  //        values when computing the fast reciprocal approximation
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out, const float eps);
+  // Overloaded function which sets eps=0.0 (icpx does not allow default
+  // values on multiversioned functions)
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out);
 
   //================================//
   // Helper Function Implementation //
@@ -2473,6 +2533,174 @@ namespace EVM
 
   inline std::string getOptLevel() {return std::string(getOptLevelRaw());}
   
+  // Helper functions to parallelize an IIR filter like an exponential averager
+  // (avg = expCoeff*avg + (1-expCoeff)*x).  This averaging is recursive, but a
+  // whole register can be computed at once by raising the expCoeff to powers
+  // 2, 4, 8, and 16.  If we define:
+  //    C = expCoeff
+  //    x[i] = input data at index i
+  //    A = initial running avg at start
+  //    k = kth lane of the SIMD register with the averager output
+  // we can compute A*C^(k+1)+sum(C^(k-i) * (1-C)*x[i], 0<=i<=k), i.e. the
+  // averager output, by shifting and summing registers.  If we unroll the
+  // averager equation, the kth output of the averager is:
+  //    y[k] = Cᵏ⁺¹·A + (1-C)·x[k] + C·(1-C)·x[k−1] + C²·(1-C)·x[k−2] + …
+  //           + Cᵏ·(1-C)·x[0]
+  // and we see the recurring term Cᶦ·(1-C) on each x[k-i] for 0<=i<=k.  This
+  // term and the sum of all previous elements can be computed with log2(N)
+  // shifts and FMA's, where N is the number of lanes or elements in the SIMD
+  // register.  The first shift/FMA by 1 lane adds pairs of adjacent elements,
+  // the second by 2 lanes sums these pairs, the third by 4 lanes sums the
+  // adjacent quad sums, etc. with zeros shifted in from the left.
+  // The helpers to compute the exponential averager output are split into 4
+  // main functions with variations for AVX512, AVX2, and AVX:
+  //    expCoeffSetup : computes C to the powers 1, 2, 4, 8, and 16
+  //    laneShift : right-shifts the elements in a register by 1, 2, 4, or 8
+  //        while shifting in zeros from the left
+  //    expAvgSum : computes sum(C^(k-i)*(1-C)*x[i]) over the range i=0:k for
+  //        the kth lane of the output
+  //    expAvgPow : computes C^k for each of the k lanes of the output,
+  //        multiplied by an initial value
+
+  // Sets out[0..4] to in, in^2, in^4, in^8 and in^16, squared in double so
+  // that each is rounded once (every register multiplies the running average
+  // by in^16, or in^8 for AVX/AVX2, so an error there would build up over the
+  // buffer)
+  //    in = exponential averaging coefficient to raise to power
+  //    out = 5 element buffer with elements set to in, in^2, in^4, in^8, and
+  //        in^16
+  inline void expCoeffSetup(const float in, float * const out)
+  {
+    double pow = in;
+    out[0] = in;
+    for(int k=1; k<5; ++k)
+    {
+      pow *= pow;
+      out[k] = static_cast<float>(pow);
+    }
+  }
+
+  // Returns the input right shifted by K elements (lane j gets in[j-K] with
+  // zeros shifted in from the left)
+  //    in = input register to right-shift
+  //    EVM::laneShift512 = input right shifted by K elements with zeros shifted
+  //        in from the left
+  template<int K> // number of elements to shift by
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline __m512 laneShift512(const __m512 in)
+  {
+    // the empty asm hides the zero from the optimizer, otherwise icpx turns
+    // the valignd into a zero-masked vexpandps or vexpandpd, 2 uops instead
+    // of 1 (the asm emits no instructions)
+    __m512i zero = _mm512_setzero_si512();
+    __asm__("" : "+v"(zero));
+    return _mm512_castsi512_ps(_mm512_alignr_epi32(_mm512_castps_si512(in),
+        zero, 16-K));
+  }
+  // AVX and AVX2 versions, only intended for K = 1, 2, 4
+  template<int K>
+  __attribute__((__target__("avx2"), __always_inline__))
+  inline __m256 laneShiftAvx2(const __m256 in)
+  {
+    if constexpr (K==4)
+    {
+      return _mm256_permute2f128_ps(in, in, 0x08);
+    }
+    else if constexpr (K==2)
+    {
+      return _mm256_blend_ps(_mm256_permutevar8x32_ps(in,
+          _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5)), _mm256_setzero_ps(),
+          0x03);
+    }
+    return _mm256_blend_ps(_mm256_permutevar8x32_ps(in,
+        _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), _mm256_setzero_ps(), 0x01);
+  }
+  template<int K>
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m256 laneShiftAvx(const __m256 in)
+  {
+    // AVX has no permute across the 128-bit halves but permute2f128: sh is in
+    // shifted up by a whole half ([0 | v0-v3]), and the shuffles take the
+    // lanes from below each half out of sh
+    const __m256 sh = _mm256_permute2f128_ps(in, in, 0x08);
+    if constexpr (K==4)
+    {
+      return sh;
+    }
+    // [0,0,v0,v1 | v2,v3,v4,v5]
+    else if constexpr (K==2)
+    {
+      return _mm256_shuffle_ps(sh, in, _MM_SHUFFLE(1, 0, 3, 2));
+    }
+    // [0,0,v0,v0 | v3,v3,v4,v4], then [0,v0,v1,v2 | v3,v4,v5,v6]
+    return _mm256_shuffle_ps(_mm256_shuffle_ps(sh, in, _MM_SHUFFLE(0, 0, 3, 3)),
+        in, _MM_SHUFFLE(2, 1, 2, 0));
+  }
+
+  // computes the exponential averager summation for each lane of the input
+  // register, where the output is sum(C^(k-i) * in[i]) over i=0:k for the kth
+  // lane, with C being the exponential averaging coefficient and the expected
+  // input (in) being (1-C) * x[k] for each lane k
+  //    in = input data times 1-expCoeff, i.e. (1-C)*x[k]
+  //    c1 = exponential averaging coefficient
+  //    c2 = exponential averaging coefficient squared
+  //    c4 = exponential averaging coefficient to the 4th power
+  //    c8 = exponential averaging coefficient to the 8th power (AVX512 only)
+  //    EVM::expAvgSum512 = sum(C^(k-i)*in[i]) over i=0:k for each lane k
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline __m512 expAvgSum512(__m512 in, const __m512 c1, const __m512 c2,
+      const __m512 c4, const __m512 c8)
+  {
+    in = _mm512_fmadd_ps(c1, laneShift512<1>(in), in);
+    in = _mm512_fmadd_ps(c2, laneShift512<2>(in), in);
+    in = _mm512_fmadd_ps(c4, laneShift512<4>(in), in);
+    return _mm512_fmadd_ps(c8, laneShift512<8>(in), in);
+  }
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline __m256 expAvgSumAvx2(__m256 in, const __m256 c1, const __m256 c2,
+      const __m256 c4)
+  {
+    in = _mm256_fmadd_ps(c1, laneShiftAvx2<1>(in), in);
+    in = _mm256_fmadd_ps(c2, laneShiftAvx2<2>(in), in);
+    return _mm256_fmadd_ps(c4, laneShiftAvx2<4>(in), in);
+  }
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m256 expAvgSumAvx(__m256 in, const __m256 c1, const __m256 c2,
+      const __m256 c4)
+  {
+    in = _mm256_add_ps(in, _mm256_mul_ps(c1, laneShiftAvx<1>(in)));
+    in = _mm256_add_ps(in, _mm256_mul_ps(c2, laneShiftAvx<2>(in)));
+    return _mm256_add_ps(in, _mm256_mul_ps(c4, laneShiftAvx<4>(in)));
+  }
+
+  // Returns the input (init) times the exponential averaging coefficient C^k
+  // for each lane k in a register, given the inputs C^1, C^2, C^4, and C^8
+  // (i.e. computes all values for C^[0:15] from these 4 for AVX512 or
+  // C^[0:7] from the first 3 for AVX/AVX2)
+  //    init = initial value for all elements of the input register
+  //    c1 = exponential averaging coefficient
+  //    c2 = exponential averaging coefficient squared
+  //    c4 = exponential averaging coefficient to the 4th power
+  //    c8 = exponential averaging coefficient to the 8th power (AVX512 only)
+  //    EVM::expAvgPow512 = init*C^k for each lane k in the register
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline __m512 expAvgPow512(const __m512 init, const __m512 c1,
+      const __m512 c2, const __m512 c4, const __m512 c8)
+  {
+    __m512 out = _mm512_mask_mul_ps(init, 0xaaaa, init, c1);
+    out = _mm512_mask_mul_ps(out, 0xcccc, out, c2);
+    out = _mm512_mask_mul_ps(out, 0xf0f0, out, c4);
+    return _mm512_mask_mul_ps(out, 0xff00, out, c8);
+  }
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m256 expAvgPowAvx(const __m256 init, const __m256 c1,
+      const __m256 c2, const __m256 c4)
+  {
+    __m256 out = _mm256_blend_ps(init, _mm256_mul_ps(init, c1), 0xaa);
+    out = _mm256_blend_ps(out, _mm256_mul_ps(out, c2), 0xcc);
+    return _mm256_blend_ps(out, _mm256_mul_ps(out, c4), 0xf0);
+  }
+
   //==================//
   // Value Comparison //
   //==================//
@@ -29688,368 +29916,10 @@ namespace EVM
     return;
   }
 
-  // Polar to cartesian conversion with phase in cycles
-  #if !defined(DISABLE_AVX512) // AVX512 
-  __attribute__((__target__("avx512f")))
-  inline void polToCart(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    __m512 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 16 phases (m = magnitude, p = phase)
-    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
-    {
-      ld1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i+8])); // B
-      mag = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm512_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCyc512(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm512_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm512_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm512_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld2);
-    }
-    // handle remaining elements (note len&15 == len%16), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 8)
-    const int rem = len&15;
-    if(rem)
-    {
-      const __mmask16 mk = mask16((rem>8? 8 : rem)<<1); // 2 floats per complex
-      ld1 = _mm512_maskz_loadu_ps(mk, reinterpret_cast<float const *>(&in[i]));
-      ld2 = _mm512_setzero_ps();
-      if(rem>8)
-        ld2 = _mm512_maskz_loadu_ps(mask16((rem-8)<<1),
-            reinterpret_cast<float const *>(&in[i+8]));
-      mag = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm512_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCyc512(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm512_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm512_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm512_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld1);
-      if(rem>8)
-        _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-            mask16((rem-8)<<1), ld2);
-    }
-    return;
-  }
-  #endif // end AVX512
-  #if !defined(DISABLE_AVX2) // AVX2
-  __attribute__((__target__("avx2,fma")))
-  inline void polToCart(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    // note: the same as the AVX version, but evm_trig.h's sin/cos uses FMA
-    __m256 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 8 phases (m = magnitude, p = phase)
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCycAvx2(ph, sn, cs);         // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCycAvx2(ph, sn, cs);         // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX2
-  #if !defined(DISABLE_AVX) // AVX 
-  __attribute__((__target__("avx")))
-  inline void polToCart(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    __m256 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 8 phases (m = magnitude, p = phase)
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCycAvx(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      TRIG::sincosCycAvx(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX 
-  __attribute__((__target__("default")))
-  inline void polToCart(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    float tmpx, tmpy, mag;
-    // note: whole cycles are removed from the phase first, so large phases
-    // keep their accuracy
-    for(int i=0; i<len; ++i)
-    {
-      mag = in[i].real();
-      sincosf(M_TWO_PI*(in[i].imag() - rintf(in[i].imag())), &tmpy, &tmpx);
-      out[i].real(mag*tmpx);
-      out[i].imag(mag*tmpy);
-    }
-    return;
-  }
-  
-  // polToCart with separate inputs for magnitude and phase, phase in cycles
-  #if !defined(DISABLE_AVX512) // AVX512 
-  __attribute__((__target__("avx512f")))
-  inline void polToCart(float const * const mag, float const * const phase,
-      const int len, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // as in the default version, the elements run from the end of the
-    // buffers to the start, in case out shares a buffer with mag or phase
-    // (the real input in the front of the complex output): a block of
-    // outputs only overwrites the inputs of later blocks, or its own after
-    // it has read them.  The blocks are counted from element 0, so the
-    // last, partial, block comes first
-    __m512 m, ph, sn, cs;
-    // indexes that interleave the real and imaginary parts of 16 elements
-    // into the registers of the first 8 and the next 8 complex outputs
-    const __m512i ilo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20,
-        5, 21, 6, 22, 7, 23);
-    const __m512i ihi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12,
-        28, 13, 29, 14, 30, 15, 31);
-    int i = len&~15; // start of the partial block (len if there is none)
-    // the partial block, 1-15 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __mmask16 mk = mask16(n);
-      m = _mm512_maskz_loadu_ps(mk, &mag[i]);
-      ph = _mm512_maskz_loadu_ps(mk, &phase[i]);
-      TRIG::sincosCyc512(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(m, cs); // x = mag*cos
-      sn = _mm512_mul_ps(m, sn); // y = mag*sin
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-          mask16(std::max(n-8, 0)<<1), _mm512_permutex2var_ps(cs, ihi, sn));
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          mask16(std::min(n, 8)<<1), _mm512_permutex2var_ps(cs, ilo, sn));
-    }
-    for(i-=16; i>=0; i-=16) // process 16 elements
-    {
-      m = _mm512_loadu_ps(&mag[i]);
-      ph = _mm512_loadu_ps(&phase[i]);
-      TRIG::sincosCyc512(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(m, cs); // x = mag*cos
-      sn = _mm512_mul_ps(m, sn); // y = mag*sin
-      // [x0,y0,x1,y1,...,x7,y7] and [x8,y8,...,x15,y15]
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-          _mm512_permutex2var_ps(cs, ihi, sn));
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm512_permutex2var_ps(cs, ilo, sn));
-    }
-    return;
-  }
-  #endif // end AVX512 
-  #if !defined(DISABLE_AVX2) // AVX2 
-  __attribute__((__target__("avx2,fma")))
-  inline void polToCart(float const * const mag, float const * const phase,
-      const int len, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // note: the same as the AVX version, but evm_trig.h's sin/cos uses FMA
-    // as in the AVX-512 version.  unpacklo and unpackhi interleave the
-    // real and imaginary parts into elements 0,1|4,5 and 2,3|6,7, and
-    // permute2f128 regroups their halves
-    __m256 m, ph, sn, cs, lo, hi;
-    int i = len&~7; // start of the partial block (len if there is none)
-    // the partial block, 1-7 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __m256i mk = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[n]));
-      m = _mm256_maskload_ps(&mag[i], mk);
-      ph = _mm256_maskload_ps(&phase[i], mk);
-      TRIG::sincosCycAvx2(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      const __m256i mk1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::min(n, 4)<<1]));
-      const __m256i mk2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::max(n-4, 0)<<1]));
-      lo = _mm256_unpacklo_ps(cs, sn);
-      hi = _mm256_unpackhi_ps(cs, sn);
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), mk2,
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), mk1,
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    for(i-=8; i>=0; i-=8) // process 8 elements
-    {
-      m = _mm256_loadu_ps(&mag[i]);
-      ph = _mm256_loadu_ps(&phase[i]);
-      TRIG::sincosCycAvx2(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      lo = _mm256_unpacklo_ps(cs, sn); // [x0,y0,x1,y1|x4,y4,x5,y5]
-      hi = _mm256_unpackhi_ps(cs, sn); // [x2,y2,x3,y3|x6,y6,x7,y7]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    return;
-  }
-  #endif // end AVX2 
-  #if !defined(DISABLE_AVX) // AVX 
-  __attribute__((__target__("avx")))
-  inline void polToCart(float const * const mag, float const * const phase,
-      const int len, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // as in the AVX-512 version.  unpacklo and unpackhi interleave the
-    // real and imaginary parts into elements 0,1|4,5 and 2,3|6,7, and
-    // permute2f128 regroups their halves
-    __m256 m, ph, sn, cs, lo, hi;
-    int i = len&~7; // start of the partial block (len if there is none)
-    // the partial block, 1-7 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __m256i mk = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[n]));
-      m = _mm256_maskload_ps(&mag[i], mk);
-      ph = _mm256_maskload_ps(&phase[i], mk);
-      TRIG::sincosCycAvx(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      const __m256i mk1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::min(n, 4)<<1]));
-      const __m256i mk2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::max(n-4, 0)<<1]));
-      lo = _mm256_unpacklo_ps(cs, sn);
-      hi = _mm256_unpackhi_ps(cs, sn);
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), mk2,
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), mk1,
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    for(i-=8; i>=0; i-=8) // process 8 elements
-    {
-      m = _mm256_loadu_ps(&mag[i]);
-      ph = _mm256_loadu_ps(&phase[i]);
-      TRIG::sincosCycAvx(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      lo = _mm256_unpacklo_ps(cs, sn); // [x0,y0,x1,y1|x4,y4,x5,y5]
-      hi = _mm256_unpackhi_ps(cs, sn); // [x2,y2,x3,y3|x6,y6,x7,y7]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    return;
-  }
-  #endif // end AVX 
-  // default
-  __attribute__((__target__("default")))
-  inline void polToCart(float const * const mag, float const * const phase,
-      const int len, complex<float> * const out)
-  {
-    float tmpx, tmpy, tmpmag;
-    // note: whole cycles are removed from the phase first, so large phases
-    // keep their accuracy, iterate backwards in case output is the same as
-    // one of the inputs
-    for(int i=len-1; i>=0; --i)
-    {
-      sincosf(M_TWO_PI*(phase[i] - rintf(phase[i])), &tmpy, &tmpx);
-      tmpmag = mag[i];
-      out[i].real(tmpmag*tmpx);
-      out[i].imag(tmpmag*tmpy);
-    }
-    return;
-  }
-
   // Polar to cartesian conversion with phase in radians
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
-  inline void polToCartRad(complex<float> const * const in, const int len,
+  inline void polToCart(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -30108,7 +29978,7 @@ namespace EVM
   #endif // end AVX512
   #if !defined(DISABLE_AVX2) // AVX2
   __attribute__((__target__("avx2,fma")))
-  inline void polToCartRad(complex<float> const * const in, const int len,
+  inline void polToCart(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -30173,7 +30043,7 @@ namespace EVM
   #endif // end AVX2
   #if !defined(DISABLE_AVX) // AVX 
   __attribute__((__target__("avx")))
-  inline void polToCartRad(complex<float> const * const in, const int len,
+  inline void polToCart(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -30229,7 +30099,7 @@ namespace EVM
   }
   #endif // end AVX 
   __attribute__((__target__("default")))
-  inline void polToCartRad(complex<float> const * const in, const int len,
+  inline void polToCart(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     float tmpx, tmpy, mag;
@@ -30246,7 +30116,7 @@ namespace EVM
   // polToCart with separate inputs for magnitude and phase, phase in radians
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
-  inline void polToCartRad(float const * const mag, float const * const phase,
+  inline void polToCart(float const * const mag, float const * const phase,
       const int len, complex<float> * const out)
   {
     if(len<=0) return;
@@ -30307,7 +30177,7 @@ namespace EVM
   #endif // end AVX512 
   #if !defined(DISABLE_AVX2) // AVX2 
   __attribute__((__target__("avx2,fma")))
-  inline void polToCartRad(float const * const mag, float const * const phase,
+  inline void polToCart(float const * const mag, float const * const phase,
       const int len, complex<float> * const out)
   {
     if(len<=0) return;
@@ -30369,7 +30239,7 @@ namespace EVM
   #endif // end AVX2 
   #if !defined(DISABLE_AVX) // AVX 
   __attribute__((__target__("avx")))
-  inline void polToCartRad(float const * const mag, float const * const phase,
+  inline void polToCart(float const * const mag, float const * const phase,
       const int len, complex<float> * const out)
   {
     if(len<=0) return;
@@ -30423,7 +30293,7 @@ namespace EVM
   #endif // end AVX 
   // default 
   __attribute__((__target__("default")))
-  inline void polToCartRad(float const * const mag, float const * const phase,
+  inline void polToCart(float const * const mag, float const * const phase,
       const int len, complex<float> * const out)
   {
     float tmpx, tmpy, tmpmag;
@@ -30439,580 +30309,10 @@ namespace EVM
     return;
   }
 
-  // polToCart with phase scaled, phase in cycles
-  #if !defined(DISABLE_AVX512) // AVX512 
-  __attribute__((__target__("avx512f")))
-  inline void polToCarts(complex<float> const * const in, const int len,
-      const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    const __m512 sc = _mm512_set1_ps(scale);
-    __m512 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 16 phases (m = magnitude, p = phase)
-    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
-    {
-      ld1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i+8])); // B
-      mag = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm512_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm512_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCyc512(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm512_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm512_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm512_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld2);
-    }
-    // handle remaining elements (note len&15 == len%16), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 8)
-    const int rem = len&15;
-    if(rem)
-    {
-      const __mmask16 mk = mask16((rem>8? 8 : rem)<<1); // 2 floats per complex
-      ld1 = _mm512_maskz_loadu_ps(mk, reinterpret_cast<float const *>(&in[i]));
-      ld2 = _mm512_setzero_ps();
-      if(rem>8)
-        ld2 = _mm512_maskz_loadu_ps(mask16((rem-8)<<1),
-            reinterpret_cast<float const *>(&in[i+8]));
-      mag = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm512_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm512_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCyc512(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm512_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm512_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm512_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld1);
-      if(rem>8)
-        _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-            mask16((rem-8)<<1), ld2);
-    }
-    return;
-  }
-  #endif // end AVX512 
-  #if !defined(DISABLE_AVX2) // AVX2 
-  __attribute__((__target__("avx2,fma")))
-  inline void polToCarts(complex<float> const * const in, const int len,
-      const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // note: the same as the AVX version, but evm_trig.h's sin/cos uses FMA
-    const __m256 sc = _mm256_set1_ps(scale);
-    __m256 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 8 phases (m = magnitude, p = phase)
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm256_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCycAvx2(ph, sn, cs);         // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm256_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCycAvx2(ph, sn, cs);         // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX2 
-  #if !defined(DISABLE_AVX) // AVX 
-  __attribute__((__target__("avx")))
-  inline void polToCarts(complex<float> const * const in, const int len,
-      const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    const __m256 sc = _mm256_set1_ps(scale);
-    __m256 ld1, ld2, mag, ph, sn, cs;
-    int i = 0;
-    // note: the magnitudes and phases of 2 registers are separated so that
-    // each sincos call computes 8 phases (m = magnitude, p = phase)
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm256_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCycAvx(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the sincos call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      mag = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Am0,Am1,Bm0,Bm1,...]
-      ph = _mm256_shuffle_ps(ld1, ld2, 0xdd);  // [Ap0,Ap1,Bp0,Bp1,...]
-      ph = _mm256_mul_ps(ph, sc);              // phase times scale
-      TRIG::sincosCycAvx(ph, sn, cs);          // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(mag, cs);             // [Ax0,Ax1,Bx0,Bx1,...]
-      sn = _mm256_mul_ps(mag, sn);             // [Ay0,Ay1,By0,By1,...]
-      ld1 = _mm256_unpacklo_ps(cs, sn);        // [Ax0,Ay0,Ax1,Ay1,...]
-      ld2 = _mm256_unpackhi_ps(cs, sn);        // [Bx0,By0,Bx1,By1,...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX 
-  // default 
-  __attribute__((__target__("default")))
-  inline void polToCarts(complex<float> const * const in, const int len,
-      const float scale, complex<float> * const out)
-  {
-    float tmpx, tmpy, mag, ph;
-    // note: the phase is scaled first and then whole cycles are removed, so
-    // large phases keep their accuracy
-    for(int i=0; i<len; ++i)
-    {
-      mag = in[i].real();
-      ph = scale*in[i].imag();
-      sincosf(M_TWO_PI*(ph - rintf(ph)), &tmpy, &tmpx);
-      out[i].real(mag*tmpx);
-      out[i].imag(mag*tmpy);
-    }
-    return;
-  }
-
-  // polToCarts with separate inputs for magnitude and phase, phase in cycles
-  #if !defined(DISABLE_AVX512) // AVX512 
-  __attribute__((__target__("avx512f")))
-  inline void polToCarts(float const * const mag, float const * const phase,
-      const int len, const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // as in the default version, the elements run from the end of the
-    // buffers to the start, in case out shares a buffer with mag or phase
-    // (the real input in the front of the complex output): a block of
-    // outputs only overwrites the inputs of later blocks, or its own after
-    // it has read them.  The blocks are counted from element 0, so the
-    // last, partial, block comes first
-    const __m512 sc = _mm512_set1_ps(scale);
-    __m512 m, ph, sn, cs;
-    // indexes that interleave the real and imaginary parts of 16 elements
-    // into the registers of the first 8 and the next 8 complex outputs
-    const __m512i ilo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20,
-        5, 21, 6, 22, 7, 23);
-    const __m512i ihi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12,
-        28, 13, 29, 14, 30, 15, 31);
-    int i = len&~15; // start of the partial block (len if there is none)
-    // the partial block, 1-15 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __mmask16 mk = mask16(n);
-      m = _mm512_maskz_loadu_ps(mk, &mag[i]);
-      ph = _mm512_maskz_loadu_ps(mk, &phase[i]);
-      ph = _mm512_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCyc512(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(m, cs); // x = mag*cos
-      sn = _mm512_mul_ps(m, sn); // y = mag*sin
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-          mask16(std::max(n-8, 0)<<1), _mm512_permutex2var_ps(cs, ihi, sn));
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          mask16(std::min(n, 8)<<1), _mm512_permutex2var_ps(cs, ilo, sn));
-    }
-    for(i-=16; i>=0; i-=16) // process 16 elements
-    {
-      m = _mm512_loadu_ps(&mag[i]);
-      ph = _mm512_loadu_ps(&phase[i]);
-      ph = _mm512_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCyc512(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm512_mul_ps(m, cs); // x = mag*cos
-      sn = _mm512_mul_ps(m, sn); // y = mag*sin
-      // [x0,y0,x1,y1,...,x7,y7] and [x8,y8,...,x15,y15]
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-          _mm512_permutex2var_ps(cs, ihi, sn));
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm512_permutex2var_ps(cs, ilo, sn));
-    }
-    return;
-  }
-  #endif // end AVX512 
-  #if !defined(DISABLE_AVX2) // AVX2 
-  __attribute__((__target__("avx2,fma")))
-  inline void polToCarts(float const * const mag, float const * const phase,
-      const int len, const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // note: the same as the AVX version, but evm_trig.h's sin/cos uses FMA
-    // as in the AVX-512 version.  unpacklo and unpackhi interleave the
-    // real and imaginary parts into elements 0,1|4,5 and 2,3|6,7, and
-    // permute2f128 regroups their halves
-    const __m256 sc = _mm256_set1_ps(scale);
-    __m256 m, ph, sn, cs, lo, hi;
-    int i = len&~7; // start of the partial block (len if there is none)
-    // the partial block, 1-7 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __m256i mk = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[n]));
-      m = _mm256_maskload_ps(&mag[i], mk);
-      ph = _mm256_maskload_ps(&phase[i], mk);
-      ph = _mm256_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCycAvx2(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      const __m256i mk1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::min(n, 4)<<1]));
-      const __m256i mk2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::max(n-4, 0)<<1]));
-      lo = _mm256_unpacklo_ps(cs, sn);
-      hi = _mm256_unpackhi_ps(cs, sn);
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), mk2,
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), mk1,
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    for(i-=8; i>=0; i-=8) // process 8 elements
-    {
-      m = _mm256_loadu_ps(&mag[i]);
-      ph = _mm256_loadu_ps(&phase[i]);
-      ph = _mm256_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCycAvx2(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      lo = _mm256_unpacklo_ps(cs, sn); // [x0,y0,x1,y1|x4,y4,x5,y5]
-      hi = _mm256_unpackhi_ps(cs, sn); // [x2,y2,x3,y3|x6,y6,x7,y7]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    return;
-  }
-  #endif // end AVX2 
-  #if !defined(DISABLE_AVX) // AVX 
-  __attribute__((__target__("avx")))
-  inline void polToCarts(float const * const mag, float const * const phase,
-      const int len, const float scale, complex<float> * const out)
-  {
-    if(len<=0) return;
-    // as in the AVX-512 version.  unpacklo and unpackhi interleave the
-    // real and imaginary parts into elements 0,1|4,5 and 2,3|6,7, and
-    // permute2f128 regroups their halves
-    const __m256 sc = _mm256_set1_ps(scale);
-    __m256 m, ph, sn, cs, lo, hi;
-    int i = len&~7; // start of the partial block (len if there is none)
-    // the partial block, 1-7 elements, with masks: the input mask selects
-    // the elements it has and the output masks twice as many floats (2 per
-    // complex output), and a zero mask reads and writes nothing
-    if(i<len)
-    {
-      const int n = len-i;
-      const __m256i mk = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[n]));
-      m = _mm256_maskload_ps(&mag[i], mk);
-      ph = _mm256_maskload_ps(&phase[i], mk);
-      ph = _mm256_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCycAvx(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      const __m256i mk1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::min(n, 4)<<1]));
-      const __m256i mk2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
-          masks[std::max(n-4, 0)<<1]));
-      lo = _mm256_unpacklo_ps(cs, sn);
-      hi = _mm256_unpackhi_ps(cs, sn);
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), mk2,
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), mk1,
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    for(i-=8; i>=0; i-=8) // process 8 elements
-    {
-      m = _mm256_loadu_ps(&mag[i]);
-      ph = _mm256_loadu_ps(&phase[i]);
-      ph = _mm256_mul_ps(ph, sc); // phase times scale, in cycles
-      TRIG::sincosCycAvx(ph, sn, cs); // sin(2*pi*ph), cos(2*pi*ph)
-      cs = _mm256_mul_ps(m, cs); // x = mag*cos
-      sn = _mm256_mul_ps(m, sn); // y = mag*sin
-      lo = _mm256_unpacklo_ps(cs, sn); // [x0,y0,x1,y1|x4,y4,x5,y5]
-      hi = _mm256_unpackhi_ps(cs, sn); // [x2,y2,x3,y3|x6,y6,x7,y7]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
-          _mm256_permute2f128_ps(lo, hi, 0x31));
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
-          _mm256_permute2f128_ps(lo, hi, 0x20));
-    }
-    return;
-  }
-  #endif // end AVX 
-  // default 
-  __attribute__((__target__("default")))
-  inline void polToCarts(float const * const mag, float const * const phase,
-      const int len, const float scale, complex<float> * const out)
-  {
-    float tmpx, tmpy, tmpmag, ph;
-    // note: the phase is scaled first and then whole cycles are removed, so
-    // large phases keep their accuracy, iterate backwards in case output is
-    // the same as one of the inputs
-    for(int i=len-1; i>=0; --i)
-    {
-      ph = scale*phase[i];
-      sincosf(M_TWO_PI*(ph - rintf(ph)), &tmpy, &tmpx);
-      tmpmag = mag[i];
-      out[i].real(tmpmag*tmpx);
-      out[i].imag(tmpmag*tmpy);
-    }
-    return;
-  }
-
-  // Cartesian to polar conversion with phase in cycles
-  #if !defined(DISABLE_AVX512) // AVX512 
-  __attribute__((__target__("avx512f")))
-  inline void cartToPol(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    __m512 ld1, ld2, re, im, mag, ang;
-    // note: evm_trig.h's atan2, also where SVML is available (see the file
-    // header)
-    int i = 0;
-    // note: the real and imaginary parts of 2 registers are separated so
-    // that each atan2 call computes 16 angles
-    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
-    {
-      ld1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i+8])); // B
-      re = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm512_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm512_mul_ps(im, im);
-      mag = _mm512_fmadd_ps(re, re, mag); // [|A0|^2,|A1|^2,|B0|^2,|B1|^2,...]
-      mag = _mm512_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2Cyc512(im, re);    // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm512_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm512_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld2);
-    }
-    // handle remaining elements (note len&15 == len%16), the atan2 call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 8)
-    const int rem = len&15;
-    if(rem)
-    {
-      const __mmask16 mk = mask16((rem>8? 8 : rem)<<1); // 2 floats per complex
-      ld1 = _mm512_maskz_loadu_ps(mk, reinterpret_cast<float const *>(&in[i]));
-      ld2 = _mm512_setzero_ps();
-      if(rem>8)
-        ld2 = _mm512_maskz_loadu_ps(mask16((rem-8)<<1),
-            reinterpret_cast<float const *>(&in[i+8]));
-      re = _mm512_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm512_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm512_mul_ps(im, im);
-      mag = _mm512_fmadd_ps(re, re, mag); // [|A0|^2,|A1|^2,|B0|^2,|B1|^2,...]
-      mag = _mm512_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2Cyc512(im, re);    // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm512_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm512_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld1);
-      if(rem>8)
-        _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
-            mask16((rem-8)<<1), ld2);
-    }
-    return;
-  }
-  #endif // end AVX512
-  #if !defined(DISABLE_AVX2) // AVX2
-  __attribute__((__target__("avx2,fma")))
-  inline void cartToPol(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    // note: the same as the AVX version except for the FMA in the magnitude
-    // and evm_trig.h's AVX2 atan2 (with FMA)
-    __m256 ld1, ld2, re, im, mag, ang;
-    int i = 0;
-    // note: the real and imaginary parts of 2 registers are separated so
-    // that each atan2 call computes 8 angles
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      re = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm256_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm256_mul_ps(im, im);
-      mag = _mm256_fmadd_ps(re, re, mag); // [|A0|^2,|A1|^2,|B0|^2,|B1|^2,...]
-      mag = _mm256_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2CycAvx2(im, re);   // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm256_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm256_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the atan2 call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      re = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm256_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm256_mul_ps(im, im);
-      mag = _mm256_fmadd_ps(re, re, mag); // [|A0|^2,|A1|^2,|B0|^2,|B1|^2,...]
-      mag = _mm256_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2CycAvx2(im, re);   // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm256_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm256_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX2
-  #if !defined(DISABLE_AVX) // AVX 
-  __attribute__((__target__("avx")))
-  inline void cartToPol(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    if(len<=0) return;
-    __m256 ld1, ld2, re, im, mag, ang;
-    int i = 0;
-    // note: the real and imaginary parts of 2 registers are separated so
-    // that each atan2 call computes 8 angles
-    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
-    {
-      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])); // A
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4])); // B
-      re = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm256_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm256_add_ps(_mm256_mul_ps(re, re), _mm256_mul_ps(im, im));
-      mag = _mm256_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2CycAvx(im, re);    // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm256_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm256_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
-      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld2);
-    }
-    // handle remaining elements (note len&7 == len%8), the atan2 call takes
-    // as long for 1 register as for 2, so the remainder is always processed
-    // as 2 registers (the second is zero if rem <= 4)
-    const int rem = len&7;
-    if(rem)
-    {
-      // note msk accounts for 2 reals per element for the complex buffers
-      const __m256i msk = _mm256_load_si256(
-          reinterpret_cast<__m256i const *>(masks[(rem>4? 4 : rem)<<1]));
-      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), msk);
-      ld2 = _mm256_setzero_ps();
-      if(rem>4)
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])));
-      re = _mm256_shuffle_ps(ld1, ld2, 0x88); // [Ar0,Ar1,Br0,Br1,...]
-      im = _mm256_shuffle_ps(ld1, ld2, 0xdd); // [Ai0,Ai1,Bi0,Bi1,...]
-      mag = _mm256_add_ps(_mm256_mul_ps(re, re), _mm256_mul_ps(im, im));
-      mag = _mm256_sqrt_ps(mag);          // [|A0|,|A1|,|B0|,|B1|,...]
-      ang = TRIG::atan2CycAvx(im, re);    // [arg(A0),arg(A1),arg(B0),...]
-      ld1 = _mm256_unpacklo_ps(mag, ang); // [|A0|,arg(A0),|A1|,arg(A1),...]
-      ld2 = _mm256_unpackhi_ps(mag, ang); // [|B0|,arg(B0),|B1|,arg(B1),...]
-      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
-      if(rem>4)
-        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]),
-            _mm256_load_si256(reinterpret_cast<__m256i const *>(
-            masks[(rem-4)<<1])), ld2);
-    }
-    return;
-  }
-  #endif // end AVX 
-  __attribute__((__target__("default")))
-  inline void cartToPol(complex<float> const * const in, const int len,
-      complex<float> * const out)
-  {
-    // note: where im is 0 the angle only depends on the sign of re, so re is
-    // moved away from 0 by +-1 there (keeping its sign, without a branch):
-    // icpx vectorizes this loop with SVML, whose atan2 gives NaN when re and
-    // im are both denormal and denormals are treated as zero (DAZ, icpx's
-    // default)
-    float ang, mag;
-    for(int i=0; i<len; ++i)
-    {
-      mag = sqrtf(in[i].real()*in[i].real()+in[i].imag()*in[i].imag());
-      ang = atan2f(in[i].imag(), in[i].real() +
-          copysignf(in[i].imag() == 0.0f, in[i].real()));
-      out[i].real(mag);
-      out[i].imag(ang*RAD_TO_CYC);
-    }
-    return;
-  }
-
   // Cartesian to polar conversion with phase in radians
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
-  inline void cartToPolRad(complex<float> const * const in, const int len,
+  inline void cartToPol(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -31067,7 +30367,7 @@ namespace EVM
   #endif // end AVX512
   #if !defined(DISABLE_AVX2) // AVX2
   __attribute__((__target__("avx2,fma")))
-  inline void cartToPolRad(complex<float> const * const in, const int len,
+  inline void cartToPol(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -31126,7 +30426,7 @@ namespace EVM
   #endif // end AVX2
   #if !defined(DISABLE_AVX) // AVX 
   __attribute__((__target__("avx")))
-  inline void cartToPolRad(complex<float> const * const in, const int len,
+  inline void cartToPol(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     if(len<=0) return;
@@ -31180,7 +30480,7 @@ namespace EVM
   }
   #endif // end AVX 
   __attribute__((__target__("default")))
-  inline void cartToPolRad(complex<float> const * const in, const int len,
+  inline void cartToPol(complex<float> const * const in, const int len,
       complex<float> * const out)
   {
     // note: where im is 0 the angle only depends on the sign of re, so re is
@@ -31475,7 +30775,7 @@ namespace EVM
   {
     if(len<=0) return;
     // as in the AVX-512 version; SVML's AVX2 sincos is about 2.4x faster
-    // than its AVX one (see polToCartRad).  The input is permuted to
+    // than its AVX one (see polToCart).  The input is permuted to
     // [x0,x1,x4,x5|x2,x3,x6,x7], so that unpacklo and unpackhi interleave
     // the cosines and sines into elements 0-3 and 4-7
     __m256 ph, sn, cs;
@@ -31651,7 +30951,7 @@ namespace EVM
   {
     if(len<=0) return;
     // as in the AVX-512 version; SVML's AVX2 sincos is about 2.4x faster
-    // than its AVX one (see polToCartRad).  The input is permuted to
+    // than its AVX one (see polToCart).  The input is permuted to
     // [x0,x1,x4,x5|x2,x3,x6,x7], so that unpacklo and unpackhi interleave
     // the cosines and sines into elements 0-3 and 4-7
     __m256 ph, sn, cs;
@@ -31848,7 +31148,7 @@ namespace EVM
   {
     if(len<=0) return;
     // as in the AVX-512 version; SVML's AVX2 sincos is about 2.4x faster
-    // than its AVX one (see polToCartRad).  The input is permuted to
+    // than its AVX one (see polToCart).  The input is permuted to
     // [x0,x1,x4,x5|x2,x3,x6,x7], so that unpacklo and unpackhi interleave
     // the cosines and sines into elements 0-3 and 4-7
     __m256 ph, sn, cs;
@@ -32040,7 +31340,7 @@ namespace EVM
   {
     if(len<=0) return;
     // as in the AVX-512 version; SVML's AVX2 sincos is about 2.4x faster
-    // than its AVX one (see polToCartRad).  The input is permuted to
+    // than its AVX one (see polToCart).  The input is permuted to
     // [x0,x1,x4,x5|x2,x3,x6,x7], so that unpacklo and unpackhi interleave
     // the cosines and sines into elements 0-3 and 4-7
     __m256 ph, sn, cs;
@@ -32234,7 +31534,7 @@ namespace EVM
   {
     if(len<=0) return;
     // as in the AVX-512 version; SVML's AVX2 sincos is about 2.4x faster
-    // than its AVX one (see polToCartRad).  The input is permuted to
+    // than its AVX one (see polToCart).  The input is permuted to
     // [x0,x1,x4,x5|x2,x3,x6,x7], so that unpacklo and unpackhi interleave
     // the cosines and sines into elements 0-3 and 4-7
     __m256 ph, sn, cs;
@@ -32373,7 +31673,7 @@ namespace EVM
     return;
   }
 
-  // FM modulation, input already integrated, no output scaling
+  // FM modulation, single precision input already integrated, no output scaling
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
   inline double fmmod(float const * const in, const int len,
@@ -32615,7 +31915,238 @@ namespace EVM
     return ph-trunc(ph);
   }
 
-  // FM modulation, input already integrated, output scaled
+  // FM modulation, double precision input already integrated, no output scaling
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline double fmmod(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the single precision version, but the phases are loaded as
+    // doubles, lo for elements 0-7 of a block and hi for 8-15.  A double
+    // input and a complex output take the same 8 bytes per element, so a
+    // block only overwrites inputs it has already loaded and the blocks can
+    // run from the start to the end, the partial block last
+    // (sincosCycDbl512 is exact while phscale*in[i] + i*phincr stays below
+    // 2^49 cycles, see the single precision version)
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m512d lo, hi;
+    __m512 sn, cs;
+    const __m512d dScale = _mm512_set1_pd(phscale);
+    const __m512d dStart = _mm512_set1_pd(p0);
+    const __m512d dIncr = _mm512_set1_pd(phincr);
+    const __m512d k1 = _mm512_setr_pd(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m512d k2 = _mm512_setr_pd(8, 9, 10, 11, 12, 13, 14, 15);
+    // phstart + k*phincr for the element offsets k of a block, so that a
+    // block's phases are base*phincr plus these, base being its first
+    // element (no rounding builds up, since base comes from i itself)
+    const __m512d kb1 = _mm512_fmadd_pd(k1, dIncr, dStart);
+    const __m512d kb2 = _mm512_fmadd_pd(k2, dIncr, dStart);
+    const __m512d step = _mm512_set1_pd(16.0);
+    // indexes that interleave the cosines and sines of 16 elements into
+    // the registers of the first 8 and the next 8 complex outputs
+    const __m512i ilo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20,
+        5, 21, 6, 22, 7, 23);
+    const __m512i ihi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12,
+        28, 13, 29, 14, 30, 15, 31);
+    // i as a double, counted up by 16 for each block rather than converted
+    // from i (see the single precision version)
+    __m512d base = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 elements
+    {
+      lo = _mm512_fmadd_pd(_mm512_loadu_pd(&in[i]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb1));
+      hi = _mm512_fmadd_pd(_mm512_loadu_pd(&in[i+8]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb2));
+      base = _mm512_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDbl512(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      // [c0,s0,c1,s1,...,c7,s7] and [c8,s8,...,c15,s15]
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm512_permutex2var_ps(cs, ilo, sn));
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          _mm512_permutex2var_ps(cs, ihi, sn));
+    }
+    // the partial block, 1-15 elements, with masks: the input masks select
+    // the doubles it has and the output masks twice as many floats (2 per
+    // complex output), and a zero mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      lo = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(static_cast<__mmask8>(
+          mask16(std::min(n, 8))), &in[i]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb1));
+      hi = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(static_cast<__mmask8>(
+          mask16(std::max(n-8, 0))), &in[i+8]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb2));
+      TRIG::sincosCycDbl512(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          mask16(std::min(n, 8)<<1), _mm512_permutex2var_ps(cs, ilo, sn));
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          mask16(std::max(n-8, 0)<<1), _mm512_permutex2var_ps(cs, ihi, sn));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline double fmmod(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the AVX-512 version, with blocks of 8: lo holds the phases of
+    // elements 0-3 and hi of 4-7, unpacklo and unpackhi interleave their
+    // cosines and sines into elements 0,1|4,5 and 2,3|6,7, and permute2f128
+    // regroups the halves (sincosCycDblAvx2 has the same 2^49 limit as
+    // sincosCycDbl512)
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m256d lo, hi;
+    __m256 sn, cs, ul, uh;
+    const __m256d dScale = _mm256_set1_pd(phscale);
+    const __m256d dStart = _mm256_set1_pd(p0);
+    const __m256d dIncr = _mm256_set1_pd(phincr);
+    const __m256d k1 = _mm256_setr_pd(0, 1, 2, 3);
+    const __m256d k2 = _mm256_setr_pd(4, 5, 6, 7);
+    const __m256d kb1 = _mm256_fmadd_pd(k1, dIncr, dStart); // see AVX-512
+    const __m256d kb2 = _mm256_fmadd_pd(k2, dIncr, dStart);
+    const __m256d step = _mm256_set1_pd(8.0);
+    // i as a double, counted up by 8 (see the AVX-512 version)
+    __m256d base = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 elements
+    {
+      lo = _mm256_fmadd_pd(_mm256_loadu_pd(&in[i]), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb1));
+      hi = _mm256_fmadd_pd(_mm256_loadu_pd(&in[i+4]), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb2));
+      base = _mm256_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDblAvx2(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    // the partial block, 1-7 elements: the same masks select the doubles it
+    // has (64-bit lanes) and the 2 floats of each complex output, and a zero
+    // mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      lo = _mm256_fmadd_pd(_mm256_maskload_pd(&in[i], m1), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb1));
+      hi = _mm256_fmadd_pd(_mm256_maskload_pd(&in[i+4], m2), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb2));
+      TRIG::sincosCycDblAvx2(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline double fmmod(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the AVX2 version, without FMA; sincosCycDblAvx removes whole
+    // cycles in double itself, so it is exact at any phase
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m256d lo, hi;
+    __m256 sn, cs, ul, uh;
+    const __m256d dScale = _mm256_set1_pd(phscale);
+    const __m256d dStart = _mm256_set1_pd(p0);
+    const __m256d dIncr = _mm256_set1_pd(phincr);
+    const __m256d k1 = _mm256_setr_pd(0, 1, 2, 3);
+    const __m256d k2 = _mm256_setr_pd(4, 5, 6, 7);
+    const __m256d kb1 = _mm256_add_pd(_mm256_mul_pd(k1, dIncr), dStart);
+    const __m256d kb2 = _mm256_add_pd(_mm256_mul_pd(k2, dIncr), dStart);
+    const __m256d step = _mm256_set1_pd(8.0);
+    // i as a double, counted up by 8 (see the AVX-512 version)
+    __m256d base = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 elements
+    {
+      lo = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(&in[i]),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb1));
+      hi = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(&in[i+4]),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb2));
+      base = _mm256_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDblAvx(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    // the partial block, 1-7 elements: the same masks select the doubles it
+    // has (64-bit lanes) and the 2 floats of each complex output, and a zero
+    // mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      lo = _mm256_add_pd(_mm256_mul_pd(_mm256_maskload_pd(&in[i], m1),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb1));
+      hi = _mm256_add_pd(_mm256_mul_pd(_mm256_maskload_pd(&in[i+4], m2),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb2));
+      TRIG::sincosCycDblAvx(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline double fmmod(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    float re, im; // real and imaginary part of output
+    double ph;    // double precision phase of element i in cycles
+    // As in tunesp, each element's phase is computed from i
+    // (without the rounding that adding phincr each time builds up), and
+    // whole cycles are removed in double before sincosf, from phstart
+    // first, so that a large phstart costs phscale*in[i] no accuracy
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    for(int i=0; i<len; ++i)
+    {
+      ph = phscale*in[i]+(p0+i*phincr);
+      sincosf(static_cast<float>(M_TWO_PI*(ph-rint(ph))), &im, &re);
+      out[i].real(re);
+      out[i].imag(im);
+    }
+    ph = p0+len*phincr; // phase of element len, for the next call
+    return ph-trunc(ph);
+  }
+
+  // FM modulation, single precision input already integrated, output scaled
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
   inline double fmmods(float const * const in, const int len,
@@ -32862,6 +32393,252 @@ namespace EVM
     // first, so that a large phstart costs phscale*in[i] no accuracy
     const double p0 = phstart-rint(phstart); // phstart less whole cycles
     for(int i=len-1; i>=0; --i)
+    {
+      ph = phscale*in[i]+(p0+i*phincr);
+      sincosf(static_cast<float>(M_TWO_PI*(ph-rint(ph))), &im, &re);
+      out[i].real(scale*re);
+      out[i].imag(scale*im);
+    }
+    ph = p0+len*phincr; // phase of element len, for the next call
+    return ph-trunc(ph);
+  }
+
+  // FM modulation, double precision input already integrated, output scaled
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline double fmmods(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out, const float scale)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the single precision version, but the phases are loaded as
+    // doubles, lo for elements 0-7 of a block and hi for 8-15.  A double
+    // input and a complex output take the same 8 bytes per element, so a
+    // block only overwrites inputs it has already loaded and the blocks can
+    // run from the start to the end, the partial block last
+    // (sincosCycDbl512 is exact while phscale*in[i] + i*phincr stays below
+    // 2^49 cycles, see the single precision version)
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m512d lo, hi;
+    __m512 sn, cs;
+    const __m512d dScale = _mm512_set1_pd(phscale);
+    const __m512d dStart = _mm512_set1_pd(p0);
+    const __m512d dIncr = _mm512_set1_pd(phincr);
+    const __m512d k1 = _mm512_setr_pd(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m512d k2 = _mm512_setr_pd(8, 9, 10, 11, 12, 13, 14, 15);
+    // phstart + k*phincr for the element offsets k of a block, so that a
+    // block's phases are base*phincr plus these, base being its first
+    // element (no rounding builds up, since base comes from i itself)
+    const __m512d kb1 = _mm512_fmadd_pd(k1, dIncr, dStart);
+    const __m512d kb2 = _mm512_fmadd_pd(k2, dIncr, dStart);
+    const __m512d step = _mm512_set1_pd(16.0);
+    const __m512 so = _mm512_set1_ps(scale); // output scale
+    // indexes that interleave the cosines and sines of 16 elements into
+    // the registers of the first 8 and the next 8 complex outputs
+    const __m512i ilo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20,
+        5, 21, 6, 22, 7, 23);
+    const __m512i ihi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12,
+        28, 13, 29, 14, 30, 15, 31);
+    // i as a double, counted up by 16 for each block rather than converted
+    // from i (see the single precision version)
+    __m512d base = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 elements
+    {
+      lo = _mm512_fmadd_pd(_mm512_loadu_pd(&in[i]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb1));
+      hi = _mm512_fmadd_pd(_mm512_loadu_pd(&in[i+8]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb2));
+      base = _mm512_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDbl512(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm512_mul_ps(so, cs);
+      sn = _mm512_mul_ps(so, sn);
+      // [c0,s0,c1,s1,...,c7,s7] and [c8,s8,...,c15,s15]
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm512_permutex2var_ps(cs, ilo, sn));
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          _mm512_permutex2var_ps(cs, ihi, sn));
+    }
+    // the partial block, 1-15 elements, with masks: the input masks select
+    // the doubles it has and the output masks twice as many floats (2 per
+    // complex output), and a zero mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      lo = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(static_cast<__mmask8>(
+          mask16(std::min(n, 8))), &in[i]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb1));
+      hi = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(static_cast<__mmask8>(
+          mask16(std::max(n-8, 0))), &in[i+8]), dScale,
+          _mm512_fmadd_pd(base, dIncr, kb2));
+      TRIG::sincosCycDbl512(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm512_mul_ps(so, cs);
+      sn = _mm512_mul_ps(so, sn);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          mask16(std::min(n, 8)<<1), _mm512_permutex2var_ps(cs, ilo, sn));
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          mask16(std::max(n-8, 0)<<1), _mm512_permutex2var_ps(cs, ihi, sn));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline double fmmods(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out, const float scale)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the AVX-512 version, with blocks of 8: lo holds the phases of
+    // elements 0-3 and hi of 4-7, unpacklo and unpackhi interleave their
+    // cosines and sines into elements 0,1|4,5 and 2,3|6,7, and permute2f128
+    // regroups the halves (sincosCycDblAvx2 has the same 2^49 limit as
+    // sincosCycDbl512)
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m256d lo, hi;
+    __m256 sn, cs, ul, uh;
+    const __m256d dScale = _mm256_set1_pd(phscale);
+    const __m256d dStart = _mm256_set1_pd(p0);
+    const __m256d dIncr = _mm256_set1_pd(phincr);
+    const __m256d k1 = _mm256_setr_pd(0, 1, 2, 3);
+    const __m256d k2 = _mm256_setr_pd(4, 5, 6, 7);
+    const __m256d kb1 = _mm256_fmadd_pd(k1, dIncr, dStart); // see AVX-512
+    const __m256d kb2 = _mm256_fmadd_pd(k2, dIncr, dStart);
+    const __m256d step = _mm256_set1_pd(8.0);
+    const __m256 so = _mm256_set1_ps(scale); // output scale
+    // i as a double, counted up by 8 (see the AVX-512 version)
+    __m256d base = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 elements
+    {
+      lo = _mm256_fmadd_pd(_mm256_loadu_pd(&in[i]), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb1));
+      hi = _mm256_fmadd_pd(_mm256_loadu_pd(&in[i+4]), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb2));
+      base = _mm256_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDblAvx2(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm256_mul_ps(so, cs);
+      sn = _mm256_mul_ps(so, sn);
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    // the partial block, 1-7 elements: the same masks select the doubles it
+    // has (64-bit lanes) and the 2 floats of each complex output, and a zero
+    // mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      lo = _mm256_fmadd_pd(_mm256_maskload_pd(&in[i], m1), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb1));
+      hi = _mm256_fmadd_pd(_mm256_maskload_pd(&in[i+4], m2), dScale,
+          _mm256_fmadd_pd(base, dIncr, kb2));
+      TRIG::sincosCycDblAvx2(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm256_mul_ps(so, cs);
+      sn = _mm256_mul_ps(so, sn);
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline double fmmods(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out, const float scale)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    // as in the AVX2 version, without FMA; sincosCycDblAvx removes whole
+    // cycles in double itself, so it is exact at any phase
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    __m256d lo, hi;
+    __m256 sn, cs, ul, uh;
+    const __m256d dScale = _mm256_set1_pd(phscale);
+    const __m256d dStart = _mm256_set1_pd(p0);
+    const __m256d dIncr = _mm256_set1_pd(phincr);
+    const __m256d k1 = _mm256_setr_pd(0, 1, 2, 3);
+    const __m256d k2 = _mm256_setr_pd(4, 5, 6, 7);
+    const __m256d kb1 = _mm256_add_pd(_mm256_mul_pd(k1, dIncr), dStart);
+    const __m256d kb2 = _mm256_add_pd(_mm256_mul_pd(k2, dIncr), dStart);
+    const __m256d step = _mm256_set1_pd(8.0);
+    const __m256 so = _mm256_set1_ps(scale); // output scale
+    // i as a double, counted up by 8 (see the AVX-512 version)
+    __m256d base = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 elements
+    {
+      lo = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(&in[i]),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb1));
+      hi = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(&in[i+4]),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb2));
+      base = _mm256_add_pd(base, step); // i of the next block
+      TRIG::sincosCycDblAvx(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm256_mul_ps(so, cs);
+      sn = _mm256_mul_ps(so, sn);
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    // the partial block, 1-7 elements: the same masks select the doubles it
+    // has (64-bit lanes) and the 2 floats of each complex output, and a zero
+    // mask reads and writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      lo = _mm256_add_pd(_mm256_mul_pd(_mm256_maskload_pd(&in[i], m1),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb1));
+      hi = _mm256_add_pd(_mm256_mul_pd(_mm256_maskload_pd(&in[i+4], m2),
+          dScale), _mm256_add_pd(_mm256_mul_pd(base, dIncr), kb2));
+      TRIG::sincosCycDblAvx(lo, hi, sn, cs); // sin, cos of 2*pi*phase
+      cs = _mm256_mul_ps(so, cs);
+      sn = _mm256_mul_ps(so, sn);
+      ul = _mm256_unpacklo_ps(cs, sn); // elements 0,1|4,5
+      uh = _mm256_unpackhi_ps(cs, sn); // elements 2,3|6,7
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_permute2f128_ps(ul, uh, 0x20));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_permute2f128_ps(ul, uh, 0x31));
+    }
+    const double ph = p0+len*phincr; // phase of element len, next call
+    return ph-trunc(ph);
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline double fmmods(double const * const in, const int len,
+      const double phscale, const double phstart, const double phincr,
+      complex<float> * const out, const float scale)
+  {
+    if(len<=0) return phstart; // no elements: the phase is unchanged
+    float re, im; // real and imaginary part of output
+    double ph;    // double precision phase of element i in cycles
+    // As in tunesp, each element's phase is computed from i
+    // (without the rounding that adding phincr each time builds up), and
+    // whole cycles are removed in double before sincosf, from phstart
+    // first, so that a large phstart costs phscale*in[i] no accuracy
+    const double p0 = phstart-rint(phstart); // phstart less whole cycles
+    for(int i=0; i<len; ++i)
     {
       ph = phscale*in[i]+(p0+i*phincr);
       sincosf(static_cast<float>(M_TWO_PI*(ph-rint(ph))), &im, &re);
@@ -36271,6 +36048,1632 @@ namespace EVM
       const double phInit, const double phIncr, complex<float> * const out)
   {
     return tunesp(in, len, phInit, phIncr, out, nullptr);
+  }
+
+  // Fs/2 frequency shift of complex data
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline int fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, const int init)
+  {
+    if(len<=0) return int(init!=0); // no elements: the phase is unchanged
+    // the sign bits of the elements at half a cycle: the odd elements for
+    // init = 0, the even ones otherwise (a register holds an even number of
+    // elements, so every register starts at 0 cycles or every one at half a
+    // cycle)
+    const __m512i sg = _mm512_castps_si512(_mm512_maskz_mov_ps(
+        init ? 0x3333 : 0xcccc, _mm512_set1_ps(-0.0f)));
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per register
+      _mm512_storeu_si512(&out[i], _mm512_xor_si512(
+          _mm512_loadu_si512(&in[i]), sg));
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1);
+      _mm512_mask_storeu_epi32(&out[i], mk, _mm512_xor_si512(
+          _mm512_maskz_loadu_epi32(mk, &in[i]), sg));
+    }
+    return (init!=0)^(len&1);
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline int fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, const int init)
+  {
+    if(len<=0) return int(init!=0); // no elements: the phase is unchanged
+    // as in the AVX512 version, with 4 complex elements per register (AVX2
+    // would add nothing)
+    const __m256 z = _mm256_setzero_ps();
+    const __m256 neg = _mm256_set1_ps(-0.0f);
+    const __m256 sg = init ? _mm256_blend_ps(z, neg, 0x33) :
+        _mm256_blend_ps(z, neg, 0xcc);
+    int i = 0;
+    for(; i<len-3; i+=4) // process 4 complex elements per register
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm256_xor_ps(
+          _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])), sg));
+    // handle remaining elements (note len&3 == len%4)
+    const int rem = len&3;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem<<1]));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk,
+          _mm256_xor_ps(_mm256_maskload_ps(
+          reinterpret_cast<float const *>(&in[i]), msk), sg));
+    }
+    return (init!=0)^(len&1);
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline int fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, const int init)
+  {
+    if(len<=0) return int(init!=0); // no elements: the phase is unchanged
+    // the elements at 0 cycles are copied, the ones at half a cycle negated
+    for(int i=int(init!=0); i<len; i+=2)
+    {
+      out[i].real(in[i].real());
+      out[i].imag(in[i].imag());
+    }
+    for(int i=int(init==0); i<len; i+=2)
+    {
+      out[i].real(-in[i].real());
+      out[i].imag(-in[i].imag());
+    }
+    // force init to be 0 or 1 then xor with 1 if length was odd to flip it for
+    // next call, or 0 if length was even to keep it the same
+    return (init!=0)^(len%2);
+  }
+
+  // AGC of real-valued data, no gain output
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff,
+      const float eps)
+  {
+    if(len<=0) return;
+    // the average before each element is the exponential scan of
+    // (1-expCoeff)*in^2 (see expAvgSum512) shifted up a lane, plus the
+    // average before the register times expCoeff^k, and the gain is
+    // sqrt(desiredAvg)*rsqrt14(max(average, eps))
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^k
+    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    __m512 avg = _mm512_set1_ps(initAvg); // average before the register
+    __m512 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_storeu_ps(&out[i], _mm512_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&15 == len%16), lane rem of pre is
+    // the average after the last element
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      ld = _mm512_maskz_loadu_ps(mk, &in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem), pre);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_mask_storeu_ps(&out[i], mk, _mm512_mul_ps(ld, gn));
+    }
+    initAvg = _mm512_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff,
+      const float eps)
+  {
+    if(len<=0) return;
+    // as in the AVX512 version, with 8 elements per register (lanes shifted
+    // by permutevar8x32 and permute2f128, see laneShiftAvx2)
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // the average after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(rem));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff,
+      const float eps)
+  {
+    if(len<=0) return;
+    // as in the AVX512 version, with 8 elements per register (lanes shifted
+    // by shuffles, see laneShiftAvx) and without FMA
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      // the last lane of s in every lane
+      avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // the average after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      alignas(32) float t[8];
+      _mm256_store_ps(t, pre);
+      avg = _mm256_set1_ps(t[rem]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff,
+      const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float magSq, gain;
+    for(int i=0; i<len; ++i)
+    {
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
+      // update average magnitude squared
+      magSq = in[i]*in[i];
+      initAvg = expCoeff*initAvg+ome*magSq;
+      // apply gain
+      out[i] = in[i]*gain;
+    }
+    return;
+  }
+
+  // agc with eps = 0, defined after every target version of agc so that it
+  // calls the dispatcher
+  inline void agc(float const * const in, const int len, float * const out,
+      float &initAvg, const float desiredAvg, const float expCoeff)
+  {
+    agc(in, len, out, initAvg, desiredAvg, expCoeff, 0.0f);
+  }
+
+  // AGC of complex-valued data, no gain output
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the real version, with the magnitudes squared of 16 elements:
+    // two permutex2var split 2 registers into their real and imaginary parts
+    // in element order, and two permutexvar repeat the gains for both parts
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^k
+    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    const __m512i ire = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18,
+        20, 22, 24, 26, 28, 30);
+    const __m512i iim = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19,
+        21, 23, 25, 27, 29, 31);
+    const __m512i glo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+        6, 6, 7, 7);
+    const __m512i ghi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13, 14, 14, 15, 15);
+    __m512 avg = _mm512_set1_ps(initAvg); // average before the register
+    __m512 l1, l2, re, im, s, pre, gn;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 complex elements per 2 registers
+    {
+      l1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i+8]));
+      re = _mm512_permutex2var_ps(l1, ire, l2);
+      im = _mm512_permutex2var_ps(l1, iim, l2);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
+          _mm512_mul_ps(re, re))), a1, a2, a4, a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
+    }
+    // the partial block, 1-15 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __mmask16 m1 = mask16(std::min(n, 8)<<1);
+      const __mmask16 m2 = mask16(std::max(n-8, 0)<<1);
+      l1 = _mm512_maskz_loadu_ps(m1, reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm512_maskz_loadu_ps(m2,
+          reinterpret_cast<float const *>(&in[i+8]));
+      re = _mm512_permutex2var_ps(l1, ire, l2);
+      im = _mm512_permutex2var_ps(l1, iim, l2);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
+          _mm512_mul_ps(re, re))), a1, a2, a4, a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n), pre);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), m2,
+          _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
+    }
+    initAvg = _mm512_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the real version, with the magnitudes squared of 8 elements:
+    // shuffle_ps splits 2 registers into their real and imaginary parts in
+    // the order 0,1,4,5 | 2,3,6,7, one permutevar8x32 puts the magnitudes
+    // squared into element order, and two more repeat the gains for both
+    // parts
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    const __m256i ord = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+    const __m256i glo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+    const __m256i ghi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 l1, l2, re, im, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
+    {
+      l1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4]));
+      re = _mm256_shuffle_ps(l1, l2, 0x88);
+      im = _mm256_shuffle_ps(l1, l2, 0xdd);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
+          _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
+    }
+    // the partial block, 1-7 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::max(n-4, 0)<<1]));
+      l1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), m1);
+      l2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]), m2);
+      re = _mm256_shuffle_ps(l1, l2, 0x88);
+      im = _mm256_shuffle_ps(l1, l2, 0xdd);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
+          _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(n));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the real version, with the magnitudes squared of 8 elements:
+    // two permute2f128 regroup 2 registers into elements 0,1|4,5 and
+    // 2,3|6,7, which shuffle_ps splits into real and imaginary parts in
+    // element order.  unpacklo/unpackhi repeat the gains for both parts in
+    // the same groups, and two permute2f128 put them in element order
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 l1, l2, t1, t2, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
+    {
+      l1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4]));
+      t1 = _mm256_permute2f128_ps(l1, l2, 0x20);
+      t2 = _mm256_permute2f128_ps(l1, l2, 0x31);
+      t1 = _mm256_add_ps(_mm256_mul_ps(_mm256_shuffle_ps(t1, t2, 0x88),
+          _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
+          _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
+      s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      // the last lane of s in every lane
+      avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      t1 = _mm256_unpacklo_ps(gn, gn);
+      t2 = _mm256_unpackhi_ps(gn, gn);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm256_mul_ps(l1,
+          _mm256_permute2f128_ps(t1, t2, 0x20)));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), _mm256_mul_ps(l2,
+          _mm256_permute2f128_ps(t1, t2, 0x31)));
+    }
+    // the partial block, 1-7 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::max(n-4, 0)<<1]));
+      l1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), m1);
+      l2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]), m2);
+      t1 = _mm256_permute2f128_ps(l1, l2, 0x20);
+      t2 = _mm256_permute2f128_ps(l1, l2, 0x31);
+      t1 = _mm256_add_ps(_mm256_mul_ps(_mm256_shuffle_ps(t1, t2, 0x88),
+          _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
+          _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
+      s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      alignas(32) float t[8];
+      _mm256_store_ps(t, pre);
+      avg = _mm256_set1_ps(t[n]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      t1 = _mm256_unpacklo_ps(gn, gn);
+      t2 = _mm256_unpackhi_ps(gn, gn);
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_mul_ps(l1, _mm256_permute2f128_ps(t1, t2, 0x20)));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_mul_ps(l2, _mm256_permute2f128_ps(t1, t2, 0x31)));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float magSq, gain;
+    for(int i=0; i<len; ++i)
+    {
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
+      // update average magnitude squared
+      magSq = in[i].real()*in[i].real()+in[i].imag()*in[i].imag();
+      initAvg = expCoeff*initAvg+ome*magSq;
+      // apply gain
+      out[i].real(in[i].real()*gain);
+      out[i].imag(in[i].imag()*gain);
+    }
+    return;
+  }
+
+  // agc with eps = 0, defined after every target version of agc so that it
+  // calls the dispatcher
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float &initAvg, const float desiredAvg,
+      const float expCoeff)
+  {
+    agc(in, len, out, initAvg, desiredAvg, expCoeff, 0.0f);
+  }
+  
+  // AGC of real-valued input, output gain
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^k
+    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    __m512 avg = _mm512_set1_ps(initAvg); // average before the register
+    __m512 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_storeu_ps(&gains[i], gn);
+      _mm512_storeu_ps(&out[i], _mm512_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&15 == len%16), lane rem of pre is
+    // the average after the last element
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      ld = _mm512_maskz_loadu_ps(mk, &in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem), pre);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_mask_storeu_ps(&gains[i], mk, gn);
+      _mm512_mask_storeu_ps(&out[i], mk, _mm512_mul_ps(ld, gn));
+    }
+    initAvg = _mm512_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&gains[i], gn);
+      _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // the average after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(rem));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&gains[i], msk, gn);
+      _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 ld, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      // the last lane of s in every lane
+      avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&gains[i], gn);
+      _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // the average after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      alignas(32) float t[8];
+      _mm256_store_ps(t, pre);
+      avg = _mm256_set1_ps(t[rem]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&gains[i], msk, gn);
+      _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff, const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float magSq, gain;
+    for(int i=0; i<len; ++i)
+    {
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
+      // update average magnitude squared
+      magSq = in[i]*in[i];
+      initAvg = expCoeff*initAvg+ome*magSq;
+      // apply gain
+      out[i] = in[i]*gain;
+      gains[i] = gain;
+    }
+    return;
+  }
+
+  // agc with eps = 0, defined after every target version of agc so that it
+  // calls the dispatcher
+  inline void agc(float const * const in, const int len, float * const out,
+      float * const gains, float &initAvg, const float desiredAvg,
+      const float expCoeff)
+  {
+    agc(in, len, out, gains, initAvg, desiredAvg, expCoeff, 0.0f);
+  }
+  
+  // AGC of complex-valued input, output gain
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^k
+    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    const __m512i ire = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18,
+        20, 22, 24, 26, 28, 30);
+    const __m512i iim = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19,
+        21, 23, 25, 27, 29, 31);
+    const __m512i glo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+        6, 6, 7, 7);
+    const __m512i ghi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13, 14, 14, 15, 15);
+    __m512 avg = _mm512_set1_ps(initAvg); // average before the register
+    __m512 l1, l2, re, im, s, pre, gn;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 complex elements per 2 registers
+    {
+      l1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i+8]));
+      re = _mm512_permutex2var_ps(l1, ire, l2);
+      im = _mm512_permutex2var_ps(l1, iim, l2);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
+          _mm512_mul_ps(re, re))), a1, a2, a4, a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_storeu_ps(&gains[i], gn);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
+          _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
+    }
+    // the partial block, 1-15 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __mmask16 m1 = mask16(std::min(n, 8)<<1);
+      const __mmask16 m2 = mask16(std::max(n-8, 0)<<1);
+      l1 = _mm512_maskz_loadu_ps(m1, reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm512_maskz_loadu_ps(m2,
+          reinterpret_cast<float const *>(&in[i+8]));
+      re = _mm512_permutex2var_ps(l1, ire, l2);
+      im = _mm512_permutex2var_ps(l1, iim, l2);
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
+          _mm512_mul_ps(re, re))), a1, a2, a4, a8);
+      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n), pre);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      _mm512_mask_storeu_ps(&gains[i], mask16(n), gn);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), m2,
+          _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
+    }
+    initAvg = _mm512_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    const __m256i ord = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+    const __m256i glo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+    const __m256i ghi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 l1, l2, re, im, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
+    {
+      l1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4]));
+      re = _mm256_shuffle_ps(l1, l2, 0x88);
+      im = _mm256_shuffle_ps(l1, l2, 0xdd);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
+          _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&gains[i], gn);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
+          _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
+          _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
+    }
+    // the partial block, 1-7 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::max(n-4, 0)<<1]));
+      l1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), m1);
+      l2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]), m2);
+      re = _mm256_shuffle_ps(l1, l2, 0x88);
+      im = _mm256_shuffle_ps(l1, l2, 0xdd);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
+          _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
+      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(n));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&gains[i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[n])), gn);
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the version without gains, also storing the gains
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^k
+    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // average goes second to match std::max(initAvg, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 avg = _mm256_set1_ps(initAvg); // average before the register
+    __m256 l1, l2, t1, t2, s, pre, gn;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
+    {
+      l1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i]));
+      l2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i+4]));
+      t1 = _mm256_permute2f128_ps(l1, l2, 0x20);
+      t2 = _mm256_permute2f128_ps(l1, l2, 0x31);
+      t1 = _mm256_add_ps(_mm256_mul_ps(_mm256_shuffle_ps(t1, t2, 0x88),
+          _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
+          _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
+      s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      // the last lane of s in every lane
+      avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_storeu_ps(&gains[i], gn);
+      t1 = _mm256_unpacklo_ps(gn, gn);
+      t2 = _mm256_unpackhi_ps(gn, gn);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm256_mul_ps(l1,
+          _mm256_permute2f128_ps(t1, t2, 0x20)));
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), _mm256_mul_ps(l2,
+          _mm256_permute2f128_ps(t1, t2, 0x31)));
+    }
+    // the partial block, 1-7 elements, with masks of twice as many floats
+    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // after the last element
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i m1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(n, 4)<<1]));
+      const __m256i m2 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::max(n-4, 0)<<1]));
+      l1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i]), m1);
+      l2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in[i+4]), m2);
+      t1 = _mm256_permute2f128_ps(l1, l2, 0x20);
+      t2 = _mm256_permute2f128_ps(l1, l2, 0x31);
+      t1 = _mm256_add_ps(_mm256_mul_ps(_mm256_shuffle_ps(t1, t2, 0x88),
+          _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
+          _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
+      s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
+      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      alignas(32) float t[8];
+      _mm256_store_ps(t, pre);
+      avg = _mm256_set1_ps(t[n]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_maskstore_ps(&gains[i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[n])), gn);
+      t1 = _mm256_unpacklo_ps(gn, gn);
+      t2 = _mm256_unpackhi_ps(gn, gn);
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
+          _mm256_mul_ps(l1, _mm256_permute2f128_ps(t1, t2, 0x20)));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
+          _mm256_mul_ps(l2, _mm256_permute2f128_ps(t1, t2, 0x31)));
+    }
+    initAvg = _mm256_cvtss_f32(avg); // the average for the next call
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff, const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float magSq, gain;
+    for(int i=0; i<len; ++i)
+    {
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
+      // update average magnitude squared
+      magSq = in[i].real()*in[i].real()+in[i].imag()*in[i].imag();
+      initAvg = expCoeff*initAvg+ome*magSq;
+      // apply gain
+      out[i].real(in[i].real()*gain);
+      out[i].imag(in[i].imag()*gain);
+      gains[i] = gain;
+    }
+    return;
+  }
+
+  // agc with eps = 0, defined after every target version of agc so that it
+  // calls the dispatcher
+  inline void agc(complex<float> const * const in, const int len,
+      complex<float> * const out, float * const gains, float &initAvg,
+      const float desiredAvg, const float expCoeff)
+  {
+    agc(in, len, out, gains, initAvg, desiredAvg, expCoeff, 0.0f);
+  }
+
+  // mean and stddev
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // the mean and the variance are each the exponential scan (see
+    // expAvgSum512) of (1-expCoeff) times their new values, plus their
+    // average before the register times expCoeff^(k+1).  The new values of
+    // the variance, (in-mean)^2, come from the means just computed
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    __m512 am = _mm512_set1_ps(initMean); // mean before the register
+    __m512 av = _mm512_set1_ps(initVar);  // variance before the register
+    __m512 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, ld), a1, a2, a4, a8);
+      mn = _mm512_fmadd_ps(pw, am, s);
+      am = _mm512_fmadd_ps(a16, am, _mm512_permutexvar_ps(last, s));
+      ld = _mm512_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      vr = _mm512_fmadd_ps(pw, av, s);
+      av = _mm512_fmadd_ps(a16, av, _mm512_permutexvar_ps(last, s));
+      _mm512_storeu_ps(&mean[i], mn);
+      _mm512_storeu_ps(&stddev[i], _mm512_sqrt_ps(_mm512_max_ps(ep, vr)));
+    }
+    // handle remaining elements (note len&15 == len%16), lane rem-1 of mn
+    // and vr is the mean and variance after the last element
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      const __m512i lst = _mm512_set1_epi32(rem-1);
+      ld = _mm512_maskz_loadu_ps(mk, &in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, ld), a1, a2, a4, a8);
+      mn = _mm512_fmadd_ps(pw, am, s);
+      am = _mm512_permutexvar_ps(lst, mn);
+      ld = _mm512_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      vr = _mm512_fmadd_ps(pw, av, s);
+      av = _mm512_permutexvar_ps(lst, vr);
+      _mm512_mask_storeu_ps(&mean[i], mk, mn);
+      _mm512_mask_storeu_ps(&stddev[i], mk, _mm512_sqrt_ps(_mm512_max_ps(ep,
+          vr)));
+    }
+    // the mean and variance for the next call
+    initMean = _mm512_cvtss_f32(am);
+    initVar = _mm512_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the AVX512 version, with 8 elements per register (lanes shifted
+    // by permutevar8x32 and permute2f128, see laneShiftAvx2)
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    __m256 am = _mm256_set1_ps(initMean); // mean before the register
+    __m256 av = _mm256_set1_ps(initVar);  // variance before the register
+    __m256 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_fmadd_ps(pw, am, s);
+      am = _mm256_fmadd_ps(a8, am, _mm256_permutevar8x32_ps(s, last));
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_fmadd_ps(pw, av, s);
+      av = _mm256_fmadd_ps(a8, av, _mm256_permutevar8x32_ps(s, last));
+      _mm256_storeu_ps(&mean[i], mn);
+      _mm256_storeu_ps(&stddev[i], _mm256_sqrt_ps(_mm256_max_ps(ep, vr)));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of mn and
+    // vr is the mean and variance after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      const __m256i lst = _mm256_set1_epi32(rem-1);
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_fmadd_ps(pw, am, s);
+      am = _mm256_permutevar8x32_ps(mn, lst);
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_fmadd_ps(pw, av, s);
+      av = _mm256_permutevar8x32_ps(vr, lst);
+      _mm256_maskstore_ps(&mean[i], msk, mn);
+      _mm256_maskstore_ps(&stddev[i], msk, _mm256_sqrt_ps(_mm256_max_ps(ep,
+          vr)));
+    }
+    // the mean and variance for the next call
+    initMean = _mm256_cvtss_f32(am);
+    initVar = _mm256_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff, const float eps)
+  {
+    if(len<=0) return;
+    // as in the AVX512 version, with 8 elements per register (lanes shifted
+    // by shuffles, see laneShiftAvx) and without FMA
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 am = _mm256_set1_ps(initMean); // mean before the register
+    __m256 av = _mm256_set1_ps(initVar);  // variance before the register
+    __m256 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_add_ps(_mm256_mul_ps(pw, am), s);
+      // the last lane of s in every lane
+      am = _mm256_add_ps(_mm256_mul_ps(a8, am), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_add_ps(_mm256_mul_ps(pw, av), s);
+      av = _mm256_add_ps(_mm256_mul_ps(a8, av), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      _mm256_storeu_ps(&mean[i], mn);
+      _mm256_storeu_ps(&stddev[i], _mm256_sqrt_ps(_mm256_max_ps(ep, vr)));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of mn and
+    // vr is the mean and variance after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      alignas(32) float t[8];
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_add_ps(_mm256_mul_ps(pw, am), s);
+      _mm256_store_ps(t, mn);
+      am = _mm256_set1_ps(t[rem-1]);
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_add_ps(_mm256_mul_ps(pw, av), s);
+      _mm256_store_ps(t, vr);
+      av = _mm256_set1_ps(t[rem-1]);
+      _mm256_maskstore_ps(&mean[i], msk, mn);
+      _mm256_maskstore_ps(&stddev[i], msk, _mm256_sqrt_ps(_mm256_max_ps(ep,
+          vr)));
+    }
+    // the mean and variance for the next call
+    initMean = _mm256_cvtss_f32(am);
+    initVar = _mm256_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff, const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float var;
+    for(int i=0; i<len; ++i)
+    {
+      initMean = expCoeff*initMean+ome*in[i];
+      var = in[i]-initMean;
+      var = var*var;
+      initVar = expCoeff*initVar+ome*var;
+      mean[i] = initMean;
+      stddev[i] = sqrtf(std::max(initVar, eps));
+    }
+    return;
+  }
+
+  // meanStddev with eps = 0, defined after every target version of
+  // meanStddev so that it calls the dispatcher
+  inline void meanStddev(float const * const in, const int len,
+      float * const mean, float * const stddev, float &initMean,
+      float &initVar, const float expCoeff)
+  {
+    meanStddev(in, len, mean, stddev, initMean, initVar, expCoeff, 0.0f);
+  }
+
+  // mean+K*stddev
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale, const float eps)
+  {
+    if(len<=0) return;
+    // as in meanStddev, with mean+scale*stddev as the output
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m512 a1 = _mm512_set1_ps(ap[0]);
+    const __m512 a2 = _mm512_set1_ps(ap[1]);
+    const __m512 a4 = _mm512_set1_ps(ap[2]);
+    const __m512 a8 = _mm512_set1_ps(ap[3]);
+    const __m512 a16 = _mm512_set1_ps(ap[4]);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
+    const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
+    const __m512 sc = _mm512_set1_ps(scale);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m512i last = _mm512_set1_epi32(15);
+    __asm__("" : "+v"(last));
+    __m512 am = _mm512_set1_ps(initMean); // mean before the register
+    __m512 av = _mm512_set1_ps(initVar);  // variance before the register
+    __m512 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, ld), a1, a2, a4, a8);
+      mn = _mm512_fmadd_ps(pw, am, s);
+      am = _mm512_fmadd_ps(a16, am, _mm512_permutexvar_ps(last, s));
+      ld = _mm512_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      vr = _mm512_fmadd_ps(pw, av, s);
+      av = _mm512_fmadd_ps(a16, av, _mm512_permutexvar_ps(last, s));
+      _mm512_storeu_ps(&out[i], _mm512_fmadd_ps(sc, _mm512_sqrt_ps(
+          _mm512_max_ps(ep, vr)), mn));
+    }
+    // handle remaining elements (note len&15 == len%16), lane rem-1 of mn
+    // and vr is the mean and variance after the last element
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      const __m512i lst = _mm512_set1_epi32(rem-1);
+      ld = _mm512_maskz_loadu_ps(mk, &in[i]);
+      s = expAvgSum512(_mm512_mul_ps(om, ld), a1, a2, a4, a8);
+      mn = _mm512_fmadd_ps(pw, am, s);
+      am = _mm512_permutexvar_ps(lst, mn);
+      ld = _mm512_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
+          a8);
+      vr = _mm512_fmadd_ps(pw, av, s);
+      av = _mm512_permutexvar_ps(lst, vr);
+      _mm512_mask_storeu_ps(&out[i], mk, _mm512_fmadd_ps(sc, _mm512_sqrt_ps(
+          _mm512_max_ps(ep, vr)), mn));
+    }
+    // the mean and variance for the next call
+    initMean = _mm512_cvtss_f32(am);
+    initVar = _mm512_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale, const float eps)
+  {
+    if(len<=0) return;
+    // as in meanStddev, with mean+scale*stddev as the output
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sc = _mm256_set1_ps(scale);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // index of the last lane, which the empty asm hides from the optimizer:
+    // icpx would turn the vpermps that broadcasts it into 2 shuffles (the asm
+    // emits no instructions)
+    __m256i last = _mm256_set1_epi32(7);
+    __asm__("" : "+x"(last));
+    __m256 am = _mm256_set1_ps(initMean); // mean before the register
+    __m256 av = _mm256_set1_ps(initVar);  // variance before the register
+    __m256 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_fmadd_ps(pw, am, s);
+      am = _mm256_fmadd_ps(a8, am, _mm256_permutevar8x32_ps(s, last));
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_fmadd_ps(pw, av, s);
+      av = _mm256_fmadd_ps(a8, av, _mm256_permutevar8x32_ps(s, last));
+      _mm256_storeu_ps(&out[i], _mm256_fmadd_ps(sc, _mm256_sqrt_ps(
+          _mm256_max_ps(ep, vr)), mn));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of mn and
+    // vr is the mean and variance after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      const __m256i lst = _mm256_set1_epi32(rem-1);
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx2(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_fmadd_ps(pw, am, s);
+      am = _mm256_permutevar8x32_ps(mn, lst);
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_fmadd_ps(pw, av, s);
+      av = _mm256_permutevar8x32_ps(vr, lst);
+      _mm256_maskstore_ps(&out[i], msk, _mm256_fmadd_ps(sc, _mm256_sqrt_ps(
+          _mm256_max_ps(ep, vr)), mn));
+    }
+    // the mean and variance for the next call
+    initMean = _mm256_cvtss_f32(am);
+    initVar = _mm256_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale, const float eps)
+  {
+    if(len<=0) return;
+    // as in meanStddev, with mean+scale*stddev as the output
+    float ap[5];
+    expCoeffSetup(expCoeff, ap);
+    const __m256 a1 = _mm256_set1_ps(ap[0]);
+    const __m256 a2 = _mm256_set1_ps(ap[1]);
+    const __m256 a4 = _mm256_set1_ps(ap[2]);
+    const __m256 a8 = _mm256_set1_ps(ap[3]);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
+    const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
+    const __m256 sc = _mm256_set1_ps(scale);
+    // note: max_ps returns the second operand on a tie or NaN, so the
+    // variance goes second to match std::max(initVar, eps) in the default
+    // version
+    const __m256 ep = _mm256_set1_ps(eps);
+    __m256 am = _mm256_set1_ps(initMean); // mean before the register
+    __m256 av = _mm256_set1_ps(initVar);  // variance before the register
+    __m256 ld, s, mn, vr;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      s = expAvgSumAvx(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_add_ps(_mm256_mul_ps(pw, am), s);
+      // the last lane of s in every lane
+      am = _mm256_add_ps(_mm256_mul_ps(a8, am), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_add_ps(_mm256_mul_ps(pw, av), s);
+      av = _mm256_add_ps(_mm256_mul_ps(a8, av), _mm256_permute_ps(
+          _mm256_permute2f128_ps(s, s, 0x11), 0xff));
+      _mm256_storeu_ps(&out[i], _mm256_add_ps(mn, _mm256_mul_ps(sc,
+          _mm256_sqrt_ps(_mm256_max_ps(ep, vr)))));
+    }
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of mn and
+    // vr is the mean and variance after the last element
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      alignas(32) float t[8];
+      ld = _mm256_maskload_ps(&in[i], msk);
+      s = expAvgSumAvx(_mm256_mul_ps(om, ld), a1, a2, a4);
+      mn = _mm256_add_ps(_mm256_mul_ps(pw, am), s);
+      _mm256_store_ps(t, mn);
+      am = _mm256_set1_ps(t[rem-1]);
+      ld = _mm256_sub_ps(ld, mn); // deviation from the mean
+      s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
+      vr = _mm256_add_ps(_mm256_mul_ps(pw, av), s);
+      _mm256_store_ps(t, vr);
+      av = _mm256_set1_ps(t[rem-1]);
+      _mm256_maskstore_ps(&out[i], msk, _mm256_add_ps(mn, _mm256_mul_ps(sc,
+          _mm256_sqrt_ps(_mm256_max_ps(ep, vr)))));
+    }
+    // the mean and variance for the next call
+    initMean = _mm256_cvtss_f32(am);
+    initVar = _mm256_cvtss_f32(av);
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale, const float eps)
+  {
+    const float ome = 1.0f-expCoeff;
+    float var;
+    for(int i=0; i<len; ++i)
+    {
+      initMean = expCoeff*initMean+ome*in[i];
+      var = in[i]-initMean;
+      var = var*var;
+      initVar = expCoeff*initVar+ome*var;
+      out[i] = initMean+scale*sqrtf(std::max(initVar, eps));
+    }
+    return;
+  }
+
+  // meanStddevSum with eps = 0, and with scale = 1 and eps = 0, defined after
+  // every target version of meanStddevSum so that they call the dispatcher
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff,
+      const float scale)
+  {
+    meanStddevSum(in, len, out, initMean, initVar, expCoeff, scale, 0.0f);
+  }
+  inline void meanStddevSum(float const * const in, const int len,
+      float * const out, float &initMean, float &initVar, const float expCoeff)
+  {
+    meanStddevSum(in, len, out, initMean, initVar, expCoeff, 1.0f, 0.0f);
+  }
+  
+  // Compute in[i]/max(1-in[i], eps)
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld;
+    // note: max_ps returns the second operand on a tie or NaN, so 1-in goes
+    // second to match std::max(1.0f-in[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      _mm512_storeu_ps(&out[i], _mm512_mul_ps(ld, _mm512_rcp14_ps(
+          _mm512_max_ps(ep, _mm512_sub_ps(one, ld)))));
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      ld = _mm512_maskz_loadu_ps(mk, &in[i]);
+      _mm512_mask_storeu_ps(&out[i], mk, _mm512_mul_ps(ld, _mm512_rcp14_ps(
+          _mm512_max_ps(ep, _mm512_sub_ps(one, ld)))));
+    }
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld;
+    // note: max_ps returns the second operand on a tie or NaN, so 1-in goes
+    // second to match std::max(1.0f-in[i], eps) in the default version (AVX2
+    // would add nothing)
+    const __m256 ep = _mm256_set1_ps(eps);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, _mm256_rcp_ps(
+          _mm256_max_ps(ep, _mm256_sub_ps(one, ld)))));
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, _mm256_rcp_ps(
+          _mm256_max_ps(ep, _mm256_sub_ps(one, ld)))));
+    }
+    return;
+  }
+  #endif // end AVX 
+  // default 
+  __attribute__((__target__("default")))
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i) out[i] = in[i]/std::max(1.0f-in[i], eps);
+    return;
+  }
+
+  // snrCnvrt with eps = 0, defined after every target version of snrCnvrt so
+  // that it calls the dispatcher
+  inline void snrCnvrt(float const * const in, const int len,
+      float * const out)
+  {
+    snrCnvrt(in, len, out, 0.0f);
   }
 
 } // namespace EVM

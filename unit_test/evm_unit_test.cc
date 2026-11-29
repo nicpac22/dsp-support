@@ -133,8 +133,7 @@ static std::vector<complex<float> > gCc;        // complex third input
 static std::vector<int8_t>          gI8;        // integer conversion inputs
 static std::vector<int16_t>         gI16;
 static std::vector<int32_t>         gI32;
-static std::vector<complex<float> > gLc;        // gAc with large phases
-static std::vector<complex<float> > gLr;
+static std::vector<complex<float> > gLr;        // gAc with large phases
 static std::vector<float>           gPf;        // |gBf|, positive divisors
 static std::vector<float>           gGa, gGb;   // divide-gather inputs
 static std::vector<float>           gEf, gLf;   // exp and log inputs
@@ -227,16 +226,13 @@ static void generateData(unsigned int seed)
         std::uniform_int_distribution<int32_t>(INT32_MIN, INT32_MAX)(gRng) :
         std::uniform_int_distribution<int32_t>(-(1<<24), 1<<24)(gRng);
   }
-  // polar inputs with large phases, derived from gAc (no draws): up to 1e4
-  // cycles for polToCart, and up to 1e7 radians for polToCartRad, well past
-  // the 65536 where evm_trig.h's reduction hands lanes over to scalar sincosf
-  // (and far enough that the lanes would be wrong without it)
-  gLc.resize(MAXLEN);  gLr.resize(MAXLEN);
+  // polar inputs with large phases, derived from gAc (no draws): up to 1e7
+  // radians for polToCart, well past the 65536 where evm_trig.h's reduction
+  // hands lanes over to scalar sincosf (and far enough that the lanes would
+  // be wrong without it)
+  gLr.resize(MAXLEN);
   for(int i=0; i<MAXLEN; ++i)
-  {
-    gLc[i] = complex<float>(gAc[i].real(), 5000.0f*gAc[i].imag());
     gLr[i] = complex<float>(gAc[i].real(), 5.0e6f*gAc[i].imag());
-  }
   // positive divisors for the square roots of divSqrt with eps = 0, derived
   // from gBf (no draws)
   gPf.resize(MAXLEN);
@@ -310,22 +306,13 @@ static cdbl signedAbsRef(const int k, const int nbufs, const bool wantMax)
   return cdbl(val);
 }
 
-// (magnitude, phase*scale) to cartesian, the baseline for polToCart and
-// polToCartRad (std::polar is undefined for a negative magnitude)
+// (magnitude, phase*scale) to cartesian, the baseline for polToCart
+// (std::polar is undefined for a negative magnitude)
 static cdbl polarRef(const complex<float> v, const double scale)
 {
   const double m  = v.real();
   const double ph = scale*v.imag();
   return cdbl(m*std::cos(ph), m*std::sin(ph));
-}
-
-// (magnitude, phase in cycles) to cartesian with whole cycles removed exactly
-// first, the baseline for polToCart at large phases
-static cdbl polarRefCyc(const complex<float> v)
-{
-  const double m  = v.real();
-  const double r  = v.imag() - std::nearbyint(static_cast<double>(v.imag()));
-  return cdbl(m*std::cos(2.0*M_PI*r), m*std::sin(2.0*M_PI*r));
 }
 
 // zneg and zpos work in place.  They are run on a copy of the input whose
@@ -2428,23 +2415,26 @@ static void checkAtan2Special(const char* name, const bool two,
 // of |scale|.  The return value must be the phase of element len, phstart +
 // len*phincr, with whole cycles removed (|r| < 1, within 1e-9 modulo whole
 // cycles), and exactly phstart for len <= 0.  Every length runs out of place
-// and in place (the real input in the front of the wider complex output,
-// which the functions handle by running from the end to the start), and
-// nothing may be written past out[len-1].
+// and in place (a float input in the front of the wider complex output,
+// which the functions handle by running from the end to the start; a double
+// input takes the same 8 bytes per element as the output), and nothing may
+// be written past out[len-1].  TI is the input type, float or double.
 //
 // The special values (zeros of both signs, quarter and half cycles, +-1,
 // infinities, NaN, denormals and large values up to FLT_MAX, in every lane
 // at lengths 1 to 40, out of place and in place) run with phscale = 1 and
 // phstart = phincr = 0, so the phase is the input itself: an infinite or NaN
-// one must give NaN in both parts.  A phstart past 2^49 cycles with
+// one must give NaN in both parts.  Double inputs also run values with
+// fractions a float can't hold, up to 2^48 + 0.25 cycles, and a double
+// denormal.  A phstart past 2^49 cycles with
 // fractional bits (2^50 + 0.25 and others) must come out right too: the
 // AVX-512/AVX2 reduction is exact below 2^49 cycles, and whole cycles are
 // removed from phstart first.  phscale*in[k] past 2^49 cycles is not tested,
 // since there only the AVX and default versions are exact.  An infinite or
 // NaN phstart or phincr must give NaN everywhere and as the return value.
 //==============================================================================
-template<class FEVM>
-static void checkFmmod(const char* name, const std::vector<float>& src,
+template<class TI, class FEVM>
+static void checkFmmod(const char* name, const std::vector<TI>& src,
                        const double phscale, const double phstart,
                        const double phincr, const double scale, FEVM runEvm)
 {
@@ -2454,7 +2444,7 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
   double worst = 0.0;
   const int n0 = static_cast<int>(src.size());
   std::vector<complex<float> > out(n0 + GUARD);
-  const float* cur = src.data(); // the input of the current run
+  const TI* cur = src.data(); // the input of the current run
   int curLen = 0;
   auto report = [&](const int len, const int k, const char* what,
                     const cdbl got, const cdbl want, const char* mode)
@@ -2462,11 +2452,12 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
     ++nbad;
     if(nshown >= MAX_REPORT) return;
     ++nshown;
-    printf("      len=%-5d element %-5d %s in=%.9g evm=%s want=%s%s\n", len, k,
-           what, (k >= 0 && k < curLen) ? cur[k] : 0.0f,
+    printf("      len=%-5d element %-5d %s in=%.*g evm=%s want=%s%s\n", len,
+           k, what, std::is_same<TI, double>::value ? 17 : 9,
+           (k >= 0 && k < curLen) ? static_cast<double>(cur[k]) : 0.0,
            format(got, true).c_str(), format(want, true).c_str(), mode);
   };
-  auto run = [&](const float* in, const int len, const int mode,
+  auto run = [&](const TI* in, const int len, const int mode,
                  std::vector<complex<float> >& o, const double ps,
                  const double p0, const double p1)
   {
@@ -2475,12 +2466,12 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
     cur = in;
     curLen = valid;
     if(mode == 0) return runEvm(in, len, ps, p0, p1, o.data());
-    std::memcpy(o.data(), in, valid*sizeof(float));
-    return runEvm(reinterpret_cast<const float*>(o.data()), len, ps, p0, p1,
+    std::memcpy(o.data(), in, valid*sizeof(TI));
+    return runEvm(reinterpret_cast<const TI*>(o.data()), len, ps, p0, p1,
                   o.data());
   };
   // the expected element, whole cycles removed in double
-  auto want = [&](const float x, const int k, const double ps,
+  auto want = [&](const TI x, const int k, const double ps,
                   const double p0, const double p1)
   {
     double ph = ps*static_cast<double>(x) + ((p0 - std::rint(p0)) + k*p1);
@@ -2528,16 +2519,34 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
   {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    const std::vector<float> sp = {0.0f, -0.0f, 0.25f, -0.25f, 0.5f, -0.5f,
+    const std::vector<float> spf = {0.0f, -0.0f, 0.25f, -0.25f, 0.5f, -0.5f,
         1.0f, -1.0f, 0.125f, inf, -inf, nan, 1.0e-40f, -1.0e-40f, 65537.3f,
         -1.0e7f, 1.0e15f, -3.4e38f, 3.4e38f};
+    std::vector<TI> sp(spf.begin(), spf.end());
+    if(std::is_same<TI, double>::value)
+    {
+      // fractions a float can't hold, below the 2^49 cycles where the
+      // AVX-512/AVX2 reduction stops being exact, and a double denormal
+      const double extra[] = {12345678.375, -98765432.1,
+          281474976710656.25, -281474976710655.75, 1.0e-310};
+      for(const double v : extra) sp.push_back(static_cast<TI>(v));
+    }
     const int nsp = static_cast<int>(sp.size());
+    // NaN or infinite, tested on the bits (icpx's fast math may drop the
+    // checks), as a double (a float converts exactly)
+    auto nonFinite = [](const TI v)
+    {
+      const double d = static_cast<double>(v);
+      uint64_t b;
+      std::memcpy(&b, &d, sizeof(b));
+      return (b & 0x7fffffffffffffffull) >= 0x7ff0000000000000ull;
+    };
     std::vector<complex<float> > o(64 + GUARD);
     for(int mode=0; mode<2; ++mode)
     for(int len=1; len<=40; ++len)
     for(int start=0; start<nsp; ++start)
     {
-      std::vector<float> in(len);
+      std::vector<TI> in(len);
       for(int k=0; k<len; ++k) in[k] = sp[(start + k) % nsp];
       const char* mname = mode ? " [in place]" : "";
       run(in.data(), len, mode, o, 1.0, 0.0, 0.0);
@@ -2546,7 +2555,7 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
       {
         const cdbl got = toCdbl(o[k]);
         ++compared;
-        if(bitsNan(in[k]) || bitsInf(in[k]))
+        if(nonFinite(in[k]))
         {
           if(!bitsNan(o[k].real()) || !bitsNan(o[k].imag()))
             report(len, k, "NaN/INF phase", got, cdbl(nan, nan), mname);
@@ -2570,7 +2579,7 @@ static void checkFmmod(const char* name, const std::vector<float>& src,
       run(src.data(), len, 0, o, 0.0, big[c], 0.0);
       for(int k=0; k<len; ++k)
       {
-        const cdbl w = want(0.0f, k, 0.0, big[c], 0.0);
+        const cdbl w = want(TI(0), k, 0.0, big[c], 0.0);
         const double e = std::abs(toCdbl(o[k]) - w)/std::fabs(scale);
         ++compared;
         if(!(e <= TOL_TRIG))
@@ -2914,6 +2923,509 @@ static void checkMagSpecial(const char* name, const double tol,
           printf("      len=%-3d in=(%g,%g) evm=%.9g\n", len, in[i].real(),
                  in[i].imag(), got[0]);
       }
+    }
+  }
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, NaN/INF/0 exact", name,
+         pass ? "PASS" : "FAIL", compared);
+  if(nbad) printf(", %d wrong", nbad);
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+//==============================================================================
+// Fs/2 frequency shift (fs2Shift)
+//
+// Element k must be in[k] with the sign bits of both parts flipped where its
+// phase, (init != 0)/2 + k/2 cycles, is half a cycle, and left as it is
+// where the phase is 0 cycles (bit tests: in is gZc, whose zeros of every
+// sign show a lost sign flip).  Every length runs with separate buffers and
+// in place, for an init of 0, 1 and other values, nothing may be written
+// past out[len-1], and the result must be the init for the next call:
+// (init != 0) flipped by an odd len, or (init != 0) for len <= 0.
+//==============================================================================
+static void checkFs2Shift(const char* name)
+{
+  ++gTests;
+  long compared = 0;
+  int nbad = 0, nshown = 0;
+  std::vector<complex<float> > out(MAXLEN + GUARD);
+  const float* of = reinterpret_cast<const float*>(out.data());
+  const float* in = reinterpret_cast<const float*>(gZc.data());
+  const int inits[] = {0, 1, 7, -1};
+  for(const int init : inits)
+  for(int mode=0; mode<2; ++mode)
+  for(size_t li=0; li<gLengths.size(); ++li)
+  {
+    const int len = gLengths[li];
+    const int valid = (len > 0) ? len : 0;
+    const char* mname = mode ? " [in place]" : "";
+    for(int k=0; k<MAXLEN+GUARD; ++k) out[k] = sentinel<complex<float> >();
+    int ret;
+    if(mode == 0) ret = EVM::fs2Shift(gZc.data(), len, out.data(), init);
+    else
+    {
+      std::memcpy(out.data(), gZc.data(), valid*sizeof(complex<float>));
+      ret = EVM::fs2Shift(out.data(), len, out.data(), init);
+    }
+    for(int k=0; k<2*valid; ++k)
+    {
+      ++compared;
+      const uint32_t flip = (((k/2) + (init != 0)) & 1) ? 0x80000000u : 0u;
+      if(floatBits(of[k]) == (floatBits(in[k]) ^ flip)) continue;
+      ++nbad;
+      if(nshown >= MAX_REPORT) continue;
+      ++nshown;
+      printf("      len=%-5d init=%-2d element %-5d %s evm=%.9g in=%.9g%s\n",
+             len, init, k/2, (k&1) ? "imag" : "real", of[k], in[k], mname);
+    }
+    for(int k=2*valid; k<2*(MAXLEN+GUARD); ++k)
+    {
+      if(isSentinel(of[k])) continue;
+      ++nbad;
+      if(nshown >= MAX_REPORT) continue;
+      ++nshown;
+      printf("      len=%-5d init=%-2d element %-5d WROTE PAST END%s\n", len,
+             init, k/2, mname);
+    }
+    const int want = (init != 0) ^ (len > 0 ? (len & 1) : 0);
+    if(ret != want)
+    {
+      ++nbad;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      len=%-5d init=%-2d returned %d, want %d%s\n", len, init,
+               ret, want, mname);
+      }
+    }
+  }
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, exact", name, pass ? "PASS" : "FAIL",
+         compared);
+  if(nbad) printf(", %d wrong", nbad);
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+//==============================================================================
+// Exponential averagers (agc, meanStddev, meanStddevSum)
+//
+// The baselines run the recursions in double from the coefficient c and
+// 1-c as the functions compute it in float.  The SIMD versions compute a
+// register of averages at once (a prefix scan with a carry from one
+// register to the next) and the defaults one element at a time, so they
+// round differently, and in float either can be off by about u/(1-c) of the
+// size of the average (u = 2^-24: each rounding decays by c per element), so
+// avgTol() allows AVG_ULPS times that.  Every length runs with separate
+// buffers and in place, nothing may be written past the end of an output,
+// and the averages left for the next call must be within the same bound
+// (unchanged for len <= 0).  At lengths 1 to 40, a NaN, an infinity of
+// either sign or a value whose square overflows goes into each position of
+// the input, and NaN or INF into the initial averages, with c = 0.9 and
+// c = 0 (no averaging: 0*INF in the recursion gives NaN).  Their baselines
+// follow the float arithmetic (a square past FLT_MAX is INF), and NaN,
+// infinities and zeros must match exactly (bit tests: icpx's fast math may
+// drop NaN checks).
+//==============================================================================
+static const double AVG_ULPS = 4.0;
+
+static double avgTol(const float c)
+{
+  return AVG_ULPS*std::ldexp(1.0, -24)/(1.0 - c);
+}
+
+// x*x in double, INF where the float square overflows
+static double sqFloat(const double x)
+{
+  const double q = x*x;
+  return (q > std::numeric_limits<float>::max()) ? HUGE_VAL : q;
+}
+
+// got against want, where want may be NaN, INF or 0: NaN, infinities and
+// zeros (with their signs) must match exactly, other values be within bound
+static bool specialOk(const float got, const double want, const double bound)
+{
+  if(want != want) return bitsNan(got);
+  if(std::isinf(want)) return bitsInf(got) && (got < 0) == (want < 0);
+  if(want == 0.0) return bitsZero(got) && bitsNeg(got) == std::signbit(want);
+  return !bitsNan(got) && std::fabs(got - want) <= bound;
+}
+
+// agc: runEvm(in, len, out, gains, avg, desired, c, eps) calls the function
+// under test (the overloads without gains ignore gains, without eps they
+// leave eps out and the driver passes eps = 0).  The gain of element k must
+// be sqrt(desired/max(A, eps)), A the average magnitude squared before it,
+// within TOL_RCP (the SIMD versions use rsqrt) plus half the average's
+// bound, and out[k] = in[k]*gain within that of |in[k]|*gain.  infInput =
+// false leaves out the infinite inputs and the squares that overflow (icpx's
+// default versions).
+template<class TI, class FEVM>
+static void checkAgc(const char* name, const bool withGains, const bool noEps,
+                     const bool infInput, FEVM runEvm)
+{
+  ++gTests;
+  const bool cplx = IsComplex<TI>::value;
+  const TI* src;
+  if constexpr (std::is_same<TI, float>::value) src = gAf.data();
+  else src = gAc.data();
+  const int nf = cplx ? 2 : 1; // floats per element
+  const double u = std::ldexp(1.0, -24);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  long compared = 0;
+  int nbad = 0, nshown = 0;
+  double worst = 0.0; // worst error as a fraction of its bound
+  std::vector<TI> out(MAXLEN + GUARD), in(MAXLEN);
+  std::vector<float> gn(MAXLEN + GUARD);
+  const float* of = reinterpret_cast<const float*>(out.data());
+  auto report = [&](const int len, const int k, const char* what,
+                    const double got, const double want, const char* mode)
+  {
+    ++nbad;
+    if(nshown >= MAX_REPORT) return;
+    ++nshown;
+    printf("      len=%-5d element %-5d %s evm=%.9g want=%.9g%s\n", len, k,
+           what, got, want, mode);
+  };
+  // c, desired, eps, initial average (with eps = 0 the start must be > 0)
+  struct P { float c, d, e, a0; };
+  const P ps[] = {{0.9f, 1.0f, 0.01f, 1.0f}, {0.99f, 2.0f, 0.05f, 0.0f},
+                  {0.0f, 0.5f, 1.0e-3f, 0.3f}, {0.999f, 1.5f, 1.0e-6f, 4.0f}};
+  for(size_t pi=0; pi<sizeof(ps)/sizeof(ps[0]); ++pi)
+  {
+    const P& q = ps[pi];
+    const float eps = noEps ? 0.0f : q.e;
+    const float a0 = (noEps && q.a0 == 0.0f) ? 0.7f : q.a0;
+    const double om = 1.0f - q.c; // 1-c as the functions compute it
+    const double atol = avgTol(q.c);
+    const double gtol = TOL_RCP + 0.5*atol;
+    for(int mode=0; mode<2; ++mode)
+    for(size_t li=0; li<gLengths.size(); ++li)
+    {
+      const int len = gLengths[li];
+      const int valid = (len > 0) ? len : 0;
+      const char* mname = mode ? " [in place]" : "";
+      for(int k=0; k<MAXLEN+GUARD; ++k)
+      {
+        out[k] = sentinel<TI>();
+        gn[k] = sentinel<float>();
+      }
+      float avg = a0;
+      if(mode == 0) runEvm(src, len, out.data(), gn.data(), avg, q.d, q.c, eps);
+      else
+      {
+        std::memcpy(out.data(), src, valid*sizeof(TI));
+        runEvm(reinterpret_cast<const TI*>(out.data()), len, out.data(),
+               gn.data(), avg, q.d, q.c, eps);
+      }
+      double A = a0;
+      for(int k=0; k<valid; ++k)
+      {
+        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
+        const cdbl x = toCdbl(src[k]);
+        const double size = std::max(std::abs(x)*g,
+            static_cast<double>(std::numeric_limits<float>::min()));
+        ++compared;
+        if(withGains)
+        {
+          const double e = std::fabs(gn[k] - g)/g;
+          if(e <= gtol) worst = std::max(worst, e/gtol);
+          else report(len, k, isSentinel(gn[k]) ? "gain NOT WRITTEN" : "gain",
+                      gn[k], g, mname);
+        }
+        const double e = std::abs(toCdbl(out[k]) - x*g)/size;
+        if(e <= gtol + 2.0*u) worst = std::max(worst, e/(gtol + 2.0*u));
+        else report(len, k, isSentinel(out[k]) ? "NOT WRITTEN" : "",
+                    std::abs(toCdbl(out[k])), std::abs(x*g), mname);
+        A = q.c*A + om*std::norm(x);
+      }
+      for(int k=nf*valid; k<nf*(MAXLEN+GUARD); ++k)
+        if(!isSentinel(of[k]))
+          report(len, k/nf, "WROTE PAST END", of[k], 0.0, mname);
+      for(int k=valid; k<MAXLEN+GUARD; ++k)
+        if(withGains && !isSentinel(gn[k]))
+          report(len, k, "gain WROTE PAST END", gn[k], 0.0, mname);
+      if(len <= 0 ? !(avg == a0) : !(std::fabs(avg - A) <= atol*A))
+        report(len, len, "average for the next call", avg, A, mname);
+    }
+    if(pi == 1 || pi == 3) continue; // specials with c = 0.9 and c = 0
+    // special values in the input (b < 4) or the initial average
+    const double sp[] = {nan, HUGE_VAL, -HUGE_VAL, 1.0e30};
+    for(int b=0; b<6; ++b)
+    for(int len=1; len<=40; ++len)
+    for(int pos=(b < 4 ? 0 : len-1); pos<len; ++pos)
+    {
+      if(!infInput && b >= 1 && b <= 3) continue;
+      std::memcpy(in.data(), src, len*sizeof(TI));
+      double a00 = a0;
+      if(b < 4)
+      {
+        float* f = reinterpret_cast<float*>(&in[pos]);
+        f[cplx ? (pos & 1) : 0] = static_cast<float>(sp[b]);
+      }
+      else a00 = (b == 4) ? nan : HUGE_VAL;
+      for(int k=0; k<MAXLEN+GUARD; ++k)
+      {
+        out[k] = sentinel<TI>();
+        gn[k] = sentinel<float>();
+      }
+      float avg = static_cast<float>(a00);
+      runEvm(in.data(), len, out.data(), gn.data(), avg, q.d, q.c, eps);
+      double A = a00;
+      for(int k=0; k<len; ++k)
+      {
+        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
+        const cdbl x = toCdbl(in[k]);
+        const double xs[2] = {x.real(), x.imag()};
+        // the size of the finite parts (a NaN or INF part needs no bound)
+        double mx = 0.0;
+        for(int part=0; part<nf; ++part)
+          if(std::isfinite(xs[part])) mx = std::max(mx, std::fabs(xs[part]));
+        const double size = std::max(2.0*mx*g,
+            static_cast<double>(std::numeric_limits<float>::min()));
+        ++compared;
+        if(withGains && !specialOk(gn[k], g, gtol*g))
+          report(len, k, b < 4 ? "gain, special input" :
+                 "gain, special start", gn[k], g, "");
+        for(int part=0; part<nf; ++part)
+          if(!specialOk(of[nf*k+part], xs[part]*g, (gtol + 2.0*u)*size))
+            report(len, k, b < 4 ? "special input" : "special start",
+                   of[nf*k+part], xs[part]*g, part ? " (imag)" : "");
+        A = q.c*A + om*(sqFloat(x.real()) + sqFloat(x.imag()));
+      }
+      if(!specialOk(avg, A, atol*std::fabs(A)))
+        report(len, len, b < 4 ? "average, special input" :
+               "average, special start", avg, A, "");
+    }
+  }
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, worst %.2f of bound", name,
+         pass ? "PASS" : "FAIL", compared, worst);
+  if(nbad) printf(", %d wrong", nbad);
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+// meanStddev and meanStddevSum: runEvm(in, len, o1, o2, mean, var, c, scale,
+// eps) calls the function under test, meanStddev with o1 = mean and o2 =
+// stddev, meanStddevSum with o1 = out (o2 unused, and scale and eps left out
+// as the overload takes them).  The mean must be within the average's bound
+// of the running average of |in| (it can cancel), the standard deviation
+// sqrt(max(var, eps)) within that of the same plus the standard deviation,
+// and meanStddevSum's out = mean + scale*stddev within the sum of both
+// bounds (|scale| times the second).  The inputs are gAf and 10 + 3*gAf,
+// whose mean is large next to its standard deviation, and the outputs also
+// run on top of the input (meanStddev's each in turn).
+template<class FEVM>
+static void checkMeanStddev(const char* name, const bool isSum,
+                            const float scale, const bool noEps, FEVM runEvm)
+{
+  ++gTests;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  long compared = 0;
+  int nbad = 0, nshown = 0;
+  double worst = 0.0; // worst error as a fraction of its bound
+  std::vector<float> o1(MAXLEN + GUARD), o2(MAXLEN + GUARD), in(MAXLEN);
+  std::vector<float> off(MAXLEN);
+  for(int k=0; k<MAXLEN; ++k) off[k] = 10.0f + 3.0f*gAf[k];
+  auto report = [&](const int len, const int k, const char* what,
+                    const double got, const double want, const char* mode)
+  {
+    ++nbad;
+    if(nshown >= MAX_REPORT) return;
+    ++nshown;
+    printf("      len=%-5d element %-5d %s evm=%.9g want=%.9g%s\n", len, k,
+           what, got, want, mode);
+  };
+  // c, eps, initial mean and variance
+  struct P { float c, e, m0, v0; };
+  const P ps[] = {{0.9f, 0.01f, 0.0f, 1.0f}, {0.99f, 0.0f, 10.0f, 0.5f},
+                  {0.0f, 0.1f, 0.0f, 0.0f}, {0.999f, 1.0e-6f, -1.0f, 2.0f}};
+  for(size_t pi=0; pi<sizeof(ps)/sizeof(ps[0]); ++pi)
+  for(int src=0; src<2; ++src)
+  {
+    const P& q = ps[pi];
+    const float* x = src ? off.data() : gAf.data();
+    const float eps = noEps ? 0.0f : q.e;
+    const double om = 1.0f - q.c; // 1-c as the functions compute it
+    const double atol = avgTol(q.c);
+    // mode 0: separate buffers, 1: o1 on top of in, 2: o2 on top of in
+    for(int mode=0; mode<(isSum ? 2 : 3); ++mode)
+    for(size_t li=0; li<gLengths.size(); ++li)
+    {
+      const int len = gLengths[li];
+      const int valid = (len > 0) ? len : 0;
+      const char* mname = (mode == 0) ? "" : (mode == 1) ?
+          " [in place, first output]" : " [in place, stddev]";
+      for(int k=0; k<MAXLEN+GUARD; ++k) o1[k] = o2[k] = sentinel<float>();
+      float m = q.m0, v = q.v0;
+      std::vector<float>& io = (mode == 2) ? o2 : o1;
+      if(mode == 0) runEvm(x, len, o1.data(), o2.data(), m, v, q.c, scale, eps);
+      else
+      {
+        std::memcpy(io.data(), x, valid*sizeof(float));
+        runEvm(io.data(), len, o1.data(), o2.data(), m, v, q.c, scale, eps);
+      }
+      double M = q.m0, V = q.v0, Mx = std::fabs(q.m0);
+      for(int k=0; k<valid; ++k)
+      {
+        M = q.c*M + om*x[k];
+        Mx = q.c*Mx + om*std::fabs(x[k]);
+        const double d = x[k] - M;
+        V = q.c*V + om*d*d;
+        const double sd = std::sqrt(std::max(V, static_cast<double>(eps)));
+        const double bm = atol*Mx, bs = atol*(Mx + sd);
+        ++compared;
+        if(isSum)
+        {
+          const double w = M + scale*sd, b = bm + std::fabs(scale)*bs;
+          const double e = std::fabs(o1[k] - w);
+          if(e <= b) worst = std::max(worst, e/b);
+          else report(len, k, isSentinel(o1[k]) ? "NOT WRITTEN" : "", o1[k],
+                      w, mname);
+          continue;
+        }
+        double e = std::fabs(o1[k] - M);
+        if(e <= bm) worst = std::max(worst, e/bm);
+        else report(len, k, isSentinel(o1[k]) ? "mean NOT WRITTEN" : "mean",
+                    o1[k], M, mname);
+        e = std::fabs(o2[k] - sd);
+        if(e <= bs) worst = std::max(worst, e/bs);
+        else report(len, k, isSentinel(o2[k]) ? "stddev NOT WRITTEN" :
+                    "stddev", o2[k], sd, mname);
+      }
+      for(int k=valid; k<MAXLEN+GUARD; ++k)
+      {
+        if(!isSentinel(o1[k]))
+          report(len, k, "WROTE PAST END", o1[k], 0.0, mname);
+        if(!isSentinel(o2[k]) && !isSum)
+          report(len, k, "stddev WROTE PAST END", o2[k], 0.0, mname);
+      }
+      const double sv = std::sqrt(V);
+      if(len <= 0 ? !(m == q.m0) : !(std::fabs(m - M) <= atol*Mx))
+        report(len, len, "mean for the next call", m, M, mname);
+      if(len <= 0 ? !(v == q.v0) :
+         !(std::fabs(v - V) <= atol*(2.0*Mx*sv + V)))
+        report(len, len, "variance for the next call", v, V, mname);
+    }
+    if(src || pi == 1 || pi == 3) continue; // specials with c = 0.9 and c = 0
+    // special values in the input (b < 4), the initial mean or variance
+    const double sp[] = {nan, HUGE_VAL, -HUGE_VAL, 1.0e25};
+    for(int b=0; b<8; ++b)
+    for(int len=1; len<=40; ++len)
+    for(int pos=(b < 4 ? 0 : len-1); pos<len; ++pos)
+    {
+      std::memcpy(in.data(), x, len*sizeof(float));
+      double m00 = q.m0, v00 = q.v0;
+      if(b < 4) in[pos] = static_cast<float>(sp[b]);
+      else if(b < 6) m00 = (b == 4) ? nan : HUGE_VAL;
+      else v00 = (b == 6) ? nan : HUGE_VAL;
+      for(int k=0; k<MAXLEN+GUARD; ++k) o1[k] = o2[k] = sentinel<float>();
+      float m = static_cast<float>(m00), v = static_cast<float>(v00);
+      runEvm(in.data(), len, o1.data(), o2.data(), m, v, q.c, scale, eps);
+      double M = m00, V = v00, Mx = std::fabs(m00);
+      const char* what = (b < 4) ? "special input" : (b < 6) ?
+          "special mean" : "special variance";
+      for(int k=0; k<len; ++k)
+      {
+        M = q.c*M + om*in[k];
+        Mx = q.c*Mx + om*std::fabs(in[k]);
+        const double d = in[k] - M;
+        V = q.c*V + om*sqFloat(d);
+        const double sd = std::sqrt(std::max(V, static_cast<double>(eps)));
+        const double bm = atol*Mx, bs = atol*(Mx + sd);
+        ++compared;
+        if(isSum)
+        {
+          if(!specialOk(o1[k], M + scale*sd, bm + std::fabs(scale)*bs))
+            report(len, k, what, o1[k], M + scale*sd, "");
+          continue;
+        }
+        if(!specialOk(o1[k], M, bm)) report(len, k, what, o1[k], M, " (mean)");
+        if(!specialOk(o2[k], sd, bs))
+          report(len, k, what, o2[k], sd, " (stddev)");
+      }
+      if(!specialOk(m, M, atol*Mx))
+        report(len, len, what, m, M, " (mean for the next call)");
+      if(!specialOk(v, V, atol*(2.0*Mx*std::sqrt(std::fabs(V)) +
+                    std::fabs(V))))
+        report(len, len, what, v, V, " (variance for the next call)");
+    }
+  }
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, worst %.2f of bound", name,
+         pass ? "PASS" : "FAIL", compared, worst);
+  if(nbad) printf(", %d wrong", nbad);
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+//==============================================================================
+// Special values for snrCnvrt
+//
+// Zeros of both signs, 0.5, -0.75, 1, the float just below 1, 2, infinities,
+// NaN, a denormal, -1e37 and 3e38 go through every lane position at lengths
+// 1 to 40.  The expected value is in/max(1-in, eps) with 1-in computed in
+// float, rounded to float (3e38/eps overflows to INF): NaN, infinities and
+// zeros must match exactly (bit tests), other values be within TOL_RCP, and
+// a result below FLT_MIN may come out as 0 under flush to zero (as may any
+// result from a denormal input under DAZ).
+//==============================================================================
+template<class FEVM>
+static void checkSnrSpecial(const char* name, const float eps, FEVM runEvm)
+{
+  ++gTests;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float grid[] = {0.0f, -0.0f, 0.5f, -0.75f, 1.0f, 0.99999994f, 2.0f,
+      inf, -inf, std::numeric_limits<float>::quiet_NaN(), 1.0e-40f, -1.0e37f,
+      3.0e38f};
+  const int ng = static_cast<int>(sizeof(grid)/sizeof(grid[0]));
+  const bool ftz = (_mm_getcsr() & _MM_FLUSH_ZERO_MASK) == _MM_FLUSH_ZERO_ON;
+  const bool daz = (_mm_getcsr() & 0x0040) != 0;
+  long compared = 0;
+  int nbad = 0, nshown = 0;
+  std::vector<float> in(40), out(40 + GUARD);
+  for(int start=0; start<ng; ++start)
+  for(int len=1; len<=40; ++len)
+  {
+    for(int k=0; k<len; ++k) in[k] = grid[(start + k) % ng];
+    for(int k=0; k<40+GUARD; ++k) out[k] = sentinel<float>();
+    runEvm(in.data(), len, out.data());
+    for(int k=0; k<40+GUARD; ++k)
+    {
+      bool ok;
+      double wv = 0.0;
+      if(k >= len) ok = isSentinel(out[k]);
+      else
+      {
+        ++compared;
+        const float x = in[k];
+        const float w = static_cast<float>(static_cast<double>(x)/
+            std::max(static_cast<double>(1.0f - x), static_cast<double>(eps)));
+        wv = w;
+        const bool tiny = std::fabs(w) < std::numeric_limits<float>::min() ||
+            (daz && bitsDenormal(x));
+        if((ftz || daz) && tiny && bitsZero(out[k])) ok = true;
+        else ok = specialOk(out[k], w, TOL_RCP*std::max(std::fabs(wv),
+            static_cast<double>(std::numeric_limits<float>::min())));
+      }
+      if(ok) continue;
+      ++nbad;
+      if(nshown >= MAX_REPORT) continue;
+      ++nshown;
+      if(k >= len)
+        printf("      len=%-5d element %-5d WROTE PAST END\n", len, k);
+      else
+        printf("      len=%-5d element %-5d in=%.9g evm=%.9g want=%.9g\n",
+               len, k, in[k], out[k], wv);
     }
   }
   const bool pass = (nbad == 0);
@@ -4333,9 +4845,9 @@ int main(int argc, char** argv)
   //--- polToCart / cartToPol : polar (mag, phase) <-> cartesian -------------
   // the polar inputs are gAc as (magnitude, phase), the cartesian inputs are
   // gZc so that atan2(0, 0) is covered.  The cartesian error is measured
-  // against the magnitude, since one part can be near zero.  polToCart,
-  // cartToPol and cartToPolRad always use evm_trig.h (in their SIMD
-  // versions), polToCartRad uses SVML on the AVX-512 and AVX2 paths when
+  // against the magnitude, since one part can be near zero.  Both take the
+  // phase in radians.  cartToPol always uses evm_trig.h (in its SIMD
+  // versions), polToCart uses SVML on the AVX-512 and AVX2 paths when
   // EVM_SVML is defined (icpx without -DDISABLE_SVML) and evm_trig.h
   // otherwise
   printf("\npolar / cartesian conversion  (sin/cos of radians: %s)\n",
@@ -4348,87 +4860,34 @@ int main(int argc, char** argv)
     TOL_TRIG, Ac, nullF,
     [](const complex<float>* a, const float*, int n, complex<float>* o)
       { EVM::polToCart(a, n, o); },
-    [](int k){ return polarRef(gAc[k], 2.0*M_PI); },
-    [](int k){ return std::fabs(static_cast<double>(gAc[k].real())); });
-
-  check<complex<float>, float, complex<float> >("polToCartRad(complex)",
-    TOL_TRIG, Ac, nullF,
-    [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::polToCartRad(a, n, o); },
     [](int k){ return polarRef(gAc[k], 1.0); },
     [](int k){ return std::fabs(static_cast<double>(gAc[k].real())); });
 
-  check<complex<float>, float, complex<float> >("polToCart(complex) large phase",
-    TOL_TRIG, gLc.data(), nullF,
-    [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::polToCart(a, n, o); },
-    [](int k){ return polarRefCyc(gLc[k]); },
-    [](int k){ return std::fabs(static_cast<double>(gLc[k].real())); });
-
-  check<complex<float>, float, complex<float> >("polToCartRad(complex) large x",
+  check<complex<float>, float, complex<float> >("polToCart(complex) large x",
     TOL_TRIG, gLr.data(), nullF,
     [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::polToCartRad(a, n, o); },
+      { EVM::polToCart(a, n, o); },
     [](int k){ return polarRef(gLr[k], 1.0); },
     [](int k){ return std::fabs(static_cast<double>(gLr[k].real())); });
 
-  // polToCarts: the phases (cycles) times the scale, rounded to float as the
-  // kernels round them (volatile, so the product is not kept in double),
-  // then whole cycles removed exactly
-  auto scaledRef = [](const complex<float> v, const float sc)
+  // the overload with the magnitudes and phases in separate buffers (gAc's,
+  // and gLr's large phases, whose magnitudes are gAc's)
   {
-    volatile float ph = sc*v.imag();
-    return polarRefCyc(complex<float>(v.real(), ph));
-  };
-  check<complex<float>, float, complex<float> >("polToCarts(complex)",
-    TOL_TRIG, Ac, nullF,
-    [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::polToCarts(a, n, 0.37f, o); },
-    [&](int k){ return scaledRef(gAc[k], 0.37f); },
-    [](int k){ return std::fabs(static_cast<double>(gAc[k].real())); });
-  check<complex<float>, float, complex<float> >("polToCarts(complex) large",
-    TOL_TRIG, gLc.data(), nullF,
-    [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::polToCarts(a, n, -2.5f, o); },
-    [&](int k){ return scaledRef(gLc[k], -2.5f); },
-    [](int k){ return std::fabs(static_cast<double>(gLc[k].real())); });
-
-  // the overloads with the magnitudes and phases in separate buffers (gAc's,
-  // and gLc's and gLr's large phases, whose magnitudes are gAc's)
-  {
-    std::vector<float> am(MAXLEN), ap(MAXLEN), lc(MAXLEN), lr(MAXLEN);
+    std::vector<float> am(MAXLEN), ap(MAXLEN), lr(MAXLEN);
     for(int i=0; i<MAXLEN; ++i)
     {
       am[i] = gAc[i].real();
       ap[i] = gAc[i].imag();
-      lc[i] = gLc[i].imag();
       lr[i] = gLr[i].imag();
     }
     checkPolarSplit("polToCart(mag, phase)", am.data(), ap.data(),
       [](const float* m, const float* ph, int n, complex<float>* o)
         { EVM::polToCart(m, ph, n, o); },
-      [](int k){ return polarRef(gAc[k], 2.0*M_PI); });
-    checkPolarSplit("polToCart(mag, phase) large phase", am.data(),
-      lc.data(),
+      [](int k){ return polarRef(gAc[k], 1.0); });
+    checkPolarSplit("polToCart(mag, phase) large x", am.data(), lr.data(),
       [](const float* m, const float* ph, int n, complex<float>* o)
         { EVM::polToCart(m, ph, n, o); },
-      [](int k){ return polarRefCyc(gLc[k]); });
-    checkPolarSplit("polToCartRad(mag, phase)", am.data(), ap.data(),
-      [](const float* m, const float* ph, int n, complex<float>* o)
-        { EVM::polToCartRad(m, ph, n, o); },
-      [](int k){ return polarRef(gAc[k], 1.0); });
-    checkPolarSplit("polToCartRad(mag, phase) large x", am.data(), lr.data(),
-      [](const float* m, const float* ph, int n, complex<float>* o)
-        { EVM::polToCartRad(m, ph, n, o); },
       [](int k){ return polarRef(gLr[k], 1.0); });
-    checkPolarSplit("polToCarts(mag, phase)", am.data(), ap.data(),
-      [](const float* m, const float* ph, int n, complex<float>* o)
-        { EVM::polToCarts(m, ph, n, 0.37f, o); },
-      [&](int k){ return scaledRef(gAc[k], 0.37f); });
-    checkPolarSplit("polToCarts(mag, phase) large", am.data(), lc.data(),
-      [](const float* m, const float* ph, int n, complex<float>* o)
-        { EVM::polToCarts(m, ph, n, -2.5f, o); },
-      [&](int k){ return scaledRef(gLc[k], -2.5f); });
   }
 
   check<complex<float>, float, complex<float> >("cartToPol(complex)",
@@ -4436,21 +4895,12 @@ int main(int argc, char** argv)
     [](const complex<float>* a, const float*, int n, complex<float>* o)
       { EVM::cartToPol(a, n, o); },
     [](int k){ return cdbl(std::abs(toCdbl(gZc[k])),
-                           std::arg(toCdbl(gZc[k]))/(2.0*M_PI)); });
-
-  check<complex<float>, float, complex<float> >("cartToPolRad(complex)",
-    TOL_TRIG, Zc, nullF,
-    [](const complex<float>* a, const float*, int n, complex<float>* o)
-      { EVM::cartToPolRad(a, n, o); },
-    [](int k){ return cdbl(std::abs(toCdbl(gZc[k])),
                            std::arg(toCdbl(gZc[k]))); });
 
   // special values: polar inputs (magnitude, phase) and cartesian (re, im).
-  // The magnitudes leave out infinities: an infinite magnitude at a quarter
-  // cycle is inf*0 = NaN where the sine or cosine is exactly 0 (evm_trig.h)
-  // but +-inf where it is only near 0 (sincosf), and neither is meaningful.
-  // Phases stay below 8.5e37 cycles, where the AVX2/AVX polToCart overflow
-  // to NaN
+  // The magnitudes leave out infinities: an infinite magnitude is inf*0 = NaN
+  // where a sine or cosine is exactly 0 but +-inf where it is only near 0,
+  // which can differ between the paths, and neither is meaningful
   {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -4463,30 +4913,22 @@ int main(int argc, char** argv)
     const int nm = sizeof(mag)/sizeof(mag[0]);
     const int np = sizeof(ph)/sizeof(ph[0]);
     const int nc = sizeof(cart)/sizeof(cart[0]);
-    // magnitude times the sine or cosine; an infinite or NaN phase gives NaN.
-    // Phases in cycles are reduced exactly to the nearest quarter cycle first,
-    // so quarter cycles give exact zeros
-    auto polWant = [](const complex<float> v, const int part, const bool cyc)
+    // magnitude times the sine or cosine; an infinite or NaN phase gives NaN
+    auto polWant = [](const complex<float> v, const int part)
     {
       const double m = v.real(), p = v.imag();
       if(!std::isfinite(p)) return std::nan("");
-      if(!cyc) return m*(part ? std::sin(p) : std::cos(p));
-      const double r = p - std::nearbyint(p);
-      const double q = std::nearbyint(4.0*r), t = r - q/4.0;
-      const double s0 = std::sin(2.0*M_PI*t), c0 = std::cos(2.0*M_PI*t);
-      const int quad = (static_cast<int>(q)%4 + 4)%4;
-      const double sv[4] = {s0, c0, -s0, -c0}, cv[4] = {c0, -s0, -c0, s0};
-      return m*(part ? sv[quad] : cv[quad]);
+      return m*(part ? std::sin(p) : std::cos(p));
     };
     auto polSize = [](const complex<float> v, const int)
       { return std::fabs(static_cast<double>(v.real())); };
     // |z| as the kernels compute it (|z|^2 overflows to inf past 1.8e19)
-    auto cartWant = [](const complex<float> v, const int part, const bool cyc)
+    auto cartWant = [](const complex<float> v, const int part)
     {
       const double x = v.real(), y = v.imag();
       if(part == 0)
         return std::sqrt(static_cast<double>(static_cast<float>(x*x + y*y)));
-      return std::atan2(y, x)/(cyc ? 2.0*M_PI : 1.0);
+      return std::atan2(y, x);
     };
     auto cartSize = [](const complex<float> v, const int part)
     {
@@ -4497,59 +4939,24 @@ int main(int argc, char** argv)
     checkPolarSpecial("polToCart special values", mag, nm, ph, np,
       [](const complex<float>* a, int n, complex<float>* o)
         { EVM::polToCart(a, n, o); },
-      [&](const complex<float> v, int part){ return polWant(v, part, true); },
-      polSize, false);
-    checkPolarSpecial("polToCartRad special values", mag, nm, ph, np,
-      [](const complex<float>* a, int n, complex<float>* o)
-        { EVM::polToCartRad(a, n, o); },
-      [&](const complex<float> v, int part){ return polWant(v, part, false); },
-      polSize, false);
-    // the split overloads get the same grid, split into magnitudes and
-    // phases first (so the in-place run only covers the complex ones), and
-    // the scaled ones a scale of -1.25, the phase times the scale rounded
-    // to float first as in the kernels
+      polWant, polSize, false);
+    // the split overload gets the same grid, split into magnitudes and phases
+    // first (so the in-place run only covers the complex one)
     auto split = [](const complex<float>* a, const int n,
                     std::vector<float>& m, std::vector<float>& p)
     {
       m.resize(n); p.resize(n);
       for(int k=0; k<n; ++k) { m[k] = a[k].real(); p[k] = a[k].imag(); }
     };
-    auto scWant = [&](const complex<float> v, const int part)
-    {
-      volatile float p = -1.25f*v.imag();
-      return polWant(complex<float>(v.real(), p), part, true);
-    };
-    checkPolarSpecial("polToCart(mag, phase) special values", mag, nm, ph,
-      np, [&](const complex<float>* a, int n, complex<float>* o)
+    checkPolarSpecial("polToCart(mag, phase) special", mag, nm, ph, np,
+      [&](const complex<float>* a, int n, complex<float>* o)
         { std::vector<float> m, p; split(a, n, m, p);
           EVM::polToCart(m.data(), p.data(), n, o); },
-      [&](const complex<float> v, int part){ return polWant(v, part, true); },
-      polSize, false);
-    checkPolarSpecial("polToCartRad(mag, phase) special", mag, nm, ph, np,
-      [&](const complex<float>* a, int n, complex<float>* o)
-        { std::vector<float> m, p; split(a, n, m, p);
-          EVM::polToCartRad(m.data(), p.data(), n, o); },
-      [&](const complex<float> v, int part){ return polWant(v, part, false); },
-      polSize, false);
-    checkPolarSpecial("polToCarts(complex) special values", mag, nm, ph, np,
-      [](const complex<float>* a, int n, complex<float>* o)
-        { EVM::polToCarts(a, n, -1.25f, o); },
-      scWant, polSize, false);
-    checkPolarSpecial("polToCarts(mag, phase) special", mag, nm, ph, np,
-      [&](const complex<float>* a, int n, complex<float>* o)
-        { std::vector<float> m, p; split(a, n, m, p);
-          EVM::polToCarts(m.data(), p.data(), n, -1.25f, o); },
-      scWant, polSize, false);
+      polWant, polSize, false);
     checkPolarSpecial("cartToPol special values", cart, nc, cart, nc,
       [](const complex<float>* a, int n, complex<float>* o)
         { EVM::cartToPol(a, n, o); },
-      [&](const complex<float> v, int part){ return cartWant(v, part, true); },
-      cartSize, true);
-    checkPolarSpecial("cartToPolRad special values", cart, nc, cart, nc,
-      [](const complex<float>* a, int n, complex<float>* o)
-        { EVM::cartToPolRad(a, n, o); },
-      [&](const complex<float> v, int part){ return cartWant(v, part, false); },
-      cartSize, true);
+      cartWant, cartSize, true);
   }
 
   //--- exp / log ------------------------------------------------------------
@@ -4692,7 +5099,7 @@ int main(int argc, char** argv)
   // of multcatan2 is measured against max(|angle|, 1) times |scale|: the
   // product is rounded in float, so its angle is only within a few 2^-24 rad,
   // which is large next to a small angle.  The SIMD versions always use
-  // evm_trig.h's atan2, as cartToPolRad does
+  // evm_trig.h's atan2, as cartToPol does
   printf("\narctangents  (atan2: evm_trig.h)\n");
   {
     typedef complex<float> C;
@@ -4831,7 +5238,9 @@ int main(int argc, char** argv)
   //--- fmmod / fmmods : scale*e^(j*2*pi*(phscale*in + phstart + i*phincr)) -
   // phases in cycles, computed in double; the SIMD versions use evm_trig.h's
   // sincosCycDbl.  The inputs are 3*gAf (up to 6 cycles) and, for the large
-  // input run, the phases of gLr (up to 1e7 cycles)
+  // input run, the phases of gLr (up to 1e7 cycles).  The double precision
+  // overloads run on 3*gAf and on 5e6*gAf + gBf in double (up to 1e7 cycles,
+  // with fractions a float can't hold)
   printf("\nFM modulation  (sin/cos of cycles: evm_trig.h)\n");
   {
     typedef complex<float> C;
@@ -4856,6 +5265,109 @@ int main(int argc, char** argv)
     checkFmmod("fmmods large phstart", xs, 1.5, 1.0e6 + 0.3, 3.7, 0.5,
       [](const float* a, int n, double ps, double p0, double p1, C* o)
         { return EVM::fmmods(a, n, ps, p0, p1, o, 0.5f); });
+
+    std::vector<double> ds(MAXLEN), dl(MAXLEN);
+    for(int i=0; i<MAXLEN; ++i)
+    {
+      ds[i] = 3.0*static_cast<double>(gAf[i]);
+      dl[i] = 5.0e6*static_cast<double>(gAf[i]) + static_cast<double>(gBf[i]);
+    }
+    checkFmmod("fmmod(double)", ds, 0.37, 12345.678, 0.1234567, 1.0,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmod(a, n, ps, p0, p1, o); });
+    checkFmmod("fmmod(double) negative incr", ds, -2.5, -0.3, -0.0371, 1.0,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmod(a, n, ps, p0, p1, o); });
+    checkFmmod("fmmod(double) large input", dl, 1.0, 0.0, 0.25, 1.0,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmod(a, n, ps, p0, p1, o); });
+    checkFmmod("fmmods(double)", ds, 0.37, 12345.678, 0.1234567, -1.7,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmods(a, n, ps, p0, p1, o, -1.7f); });
+    checkFmmod("fmmods(double) large phstart", ds, 1.5, 1.0e6 + 0.3, 3.7, 0.5,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmods(a, n, ps, p0, p1, o, 0.5f); });
+    checkFmmod("fmmods(double) large input", dl, 0.37, -0.3, 0.1234567, -1.7,
+      [](const double* a, int n, double ps, double p0, double p1, C* o)
+        { return EVM::fmmods(a, n, ps, p0, p1, o, -1.7f); });
+  }
+
+  //--- fs2Shift / agc / meanStddev / meanStddevSum / snrCnvrt ---------------
+  printf("\nfs2Shift / agc / meanStddev / snrCnvrt\n");
+  {
+    checkFs2Shift("fs2Shift");
+    typedef complex<float> C;
+    // icpx's fast math in the default versions of agc gives NaN for the
+    // average after an infinite input or a square that overflows, where
+    // g++'s default and the SIMD paths give INF (and then gains of 0), so
+    // those inputs are only checked on the SIMD paths with icpx
+    const std::string lvl = EVM::getOptLevel();
+#if defined(__INTEL_LLVM_COMPILER)
+    const bool inf = (lvl == "AVX512" || lvl == "AVX2" || lvl == "AVX");
+#else
+    const bool inf = true;
+#endif
+    checkAgc<float>("agc(float)", false, false, inf,
+      [](const float* a, int n, float* o, float*, float& av, float d, float c,
+         float e) { EVM::agc(a, n, o, av, d, c, e); });
+    checkAgc<C>("agc(complex)", false, false, inf,
+      [](const C* a, int n, C* o, float*, float& av, float d, float c,
+         float e) { EVM::agc(a, n, o, av, d, c, e); });
+    checkAgc<float>("agc(float) gains", true, false, inf,
+      [](const float* a, int n, float* o, float* g, float& av, float d,
+         float c, float e) { EVM::agc(a, n, o, g, av, d, c, e); });
+    checkAgc<C>("agc(complex) gains", true, false, inf,
+      [](const C* a, int n, C* o, float* g, float& av, float d, float c,
+         float e) { EVM::agc(a, n, o, g, av, d, c, e); });
+    checkAgc<float>("agc(float) eps = 0", false, true, inf,
+      [](const float* a, int n, float* o, float*, float& av, float d, float c,
+         float) { EVM::agc(a, n, o, av, d, c); });
+    checkAgc<C>("agc(complex) eps = 0", false, true, inf,
+      [](const C* a, int n, C* o, float*, float& av, float d, float c, float)
+        { EVM::agc(a, n, o, av, d, c); });
+    checkAgc<float>("agc(float) gains, eps = 0", true, true, inf,
+      [](const float* a, int n, float* o, float* g, float& av, float d,
+         float c, float) { EVM::agc(a, n, o, g, av, d, c); });
+    checkAgc<C>("agc(complex) gains, eps = 0", true, true, inf,
+      [](const C* a, int n, C* o, float* g, float& av, float d, float c,
+         float) { EVM::agc(a, n, o, g, av, d, c); });
+
+    checkMeanStddev("meanStddev", false, 0.0f, false,
+      [](const float* a, int n, float* o1, float* o2, float& m, float& v,
+         float c, float, float e)
+        { EVM::meanStddev(a, n, o1, o2, m, v, c, e); });
+    checkMeanStddev("meanStddev eps = 0", false, 0.0f, true,
+      [](const float* a, int n, float* o1, float* o2, float& m, float& v,
+         float c, float, float) { EVM::meanStddev(a, n, o1, o2, m, v, c); });
+    checkMeanStddev("meanStddevSum", true, 2.5f, false,
+      [](const float* a, int n, float* o1, float*, float& m, float& v,
+         float c, float sc, float e)
+        { EVM::meanStddevSum(a, n, o1, m, v, c, sc, e); });
+    checkMeanStddev("meanStddevSum scale < 0, eps = 0", true, -1.5f, true,
+      [](const float* a, int n, float* o1, float*, float& m, float& v,
+         float c, float sc, float)
+        { EVM::meanStddevSum(a, n, o1, m, v, c, sc); });
+    checkMeanStddev("meanStddevSum scale = 1, eps = 0", true, 1.0f, true,
+      [](const float* a, int n, float* o1, float*, float& m, float& v,
+         float c, float, float) { EVM::meanStddevSum(a, n, o1, m, v, c); });
+
+    // the eps = 0 overload runs on 0.5*gAf, in [-1, 1), so 1-in stays above
+    // 0 (in[k]/(1-in[k]) up to about 1.7e7)
+    static std::vector<float> half(MAXLEN);
+    for(int k=0; k<MAXLEN; ++k) half[k] = 0.5f*gAf[k];
+    check<float, float, float>("snrCnvrt eps", TOL_RCP, Af, nullF,
+      [](const float* a, const float*, int n, float* o)
+        { EVM::snrCnvrt(a, n, o, GEPS); },
+      [](int k){ return cdbl(gAf[k]/std::max(
+          static_cast<double>(1.0f - gAf[k]), static_cast<double>(GEPS))); });
+    check<float, float, float>("snrCnvrt", TOL_RCP, half.data(), nullF,
+      [](const float* a, const float*, int n, float* o)
+        { EVM::snrCnvrt(a, n, o); },
+      [](int k){ return cdbl(half[k]/static_cast<double>(1.0f - half[k])); });
+    checkSnrSpecial("snrCnvrt special values, eps", GEPS,
+      [](const float* a, int n, float* o){ EVM::snrCnvrt(a, n, o, GEPS); });
+    checkSnrSpecial("snrCnvrt special values", 0.0f,
+      [](const float* a, int n, float* o){ EVM::snrCnvrt(a, n, o); });
   }
 
   //--- getSize sanity -------------------------------------------------------
