@@ -3059,11 +3059,11 @@ static bool specialOk(const float got, const double want, const double bound)
 // agc: runEvm(in, len, out, gains, avg, desired, c, eps) calls the function
 // under test (the overloads without gains ignore gains, without eps they
 // leave eps out and the driver passes eps = 0).  The gain of element k must
-// be sqrt(desired/max(A, eps)), A the average magnitude squared before it,
-// within TOL_RCP (the SIMD versions use rsqrt) plus half the average's
-// bound, and out[k] = in[k]*gain within that of |in[k]|*gain.  infInput =
-// false leaves out the infinite inputs and the squares that overflow (icpx's
-// default versions).
+// be sqrt(desired/max(A, eps)), A the average magnitude squared after it is
+// updated with in[k], within TOL_RCP (the SIMD versions use rsqrt) plus half
+// the average's bound, and out[k] = in[k]*gain within that of |in[k]|*gain.
+// infInput = false leaves out the infinite inputs and the squares that
+// overflow (icpx's default versions).
 template<class TI, class FEVM>
 static void checkAgc(const char* name, const bool withGains, const bool noEps,
                      const bool infInput, FEVM runEvm)
@@ -3125,8 +3125,9 @@ static void checkAgc(const char* name, const bool withGains, const bool noEps,
       double A = a0;
       for(int k=0; k<valid; ++k)
       {
-        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
         const cdbl x = toCdbl(src[k]);
+        A = q.c*A + om*std::norm(x);
+        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
         const double size = std::max(std::abs(x)*g,
             static_cast<double>(std::numeric_limits<float>::min()));
         ++compared;
@@ -3141,7 +3142,6 @@ static void checkAgc(const char* name, const bool withGains, const bool noEps,
         if(e <= gtol + 2.0*u) worst = std::max(worst, e/(gtol + 2.0*u));
         else report(len, k, isSentinel(out[k]) ? "NOT WRITTEN" : "",
                     std::abs(toCdbl(out[k])), std::abs(x*g), mname);
-        A = q.c*A + om*std::norm(x);
       }
       for(int k=nf*valid; k<nf*(MAXLEN+GUARD); ++k)
         if(!isSentinel(of[k]))
@@ -3178,8 +3178,9 @@ static void checkAgc(const char* name, const bool withGains, const bool noEps,
       double A = a00;
       for(int k=0; k<len; ++k)
       {
-        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
         const cdbl x = toCdbl(in[k]);
+        A = q.c*A + om*(sqFloat(x.real()) + sqFloat(x.imag()));
+        const double g = std::sqrt(q.d/std::max(A, static_cast<double>(eps)));
         const double xs[2] = {x.real(), x.imag()};
         // the size of the finite parts (a NaN or INF part needs no bound)
         double mx = 0.0;
@@ -3195,7 +3196,6 @@ static void checkAgc(const char* name, const bool withGains, const bool noEps,
           if(!specialOk(of[nf*k+part], xs[part]*g, (gtol + 2.0*u)*size))
             report(len, k, b < 4 ? "special input" : "special start",
                    of[nf*k+part], xs[part]*g, part ? " (imag)" : "");
-        A = q.c*A + om*(sqFloat(x.real()) + sqFloat(x.imag()));
       }
       if(!specialOk(avg, A, atol*std::fabs(A)))
         report(len, len, b < 4 ? "average, special input" :

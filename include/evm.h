@@ -2313,8 +2313,9 @@ namespace EVM
   // its magnitude squared to keep it as close to the specified constant value
   // as possible.  Uses an exponential averager to compute average magnitude
   // squared of the input data and a fast reciprocal square root approximation
-  // to compute the gain from the average magnitude squared.  Output buffer may
-  // be the same as input buffer.
+  // to compute the gain from the average magnitude squared.  The gain applied
+  // to each value comes from the average after that value is added to it.
+  // Output buffer may be the same as input buffer.
   //    in = input buffer of values to apply AGC to
   //    len = number of values to process
   //    out = output buffer of values after AGC applied
@@ -36137,9 +36138,9 @@ namespace EVM
       const float eps)
   {
     if(len<=0) return;
-    // the average before each element is the exponential scan of
-    // (1-expCoeff)*in^2 (see expAvgSum512) shifted up a lane, plus the
-    // average before the register times expCoeff^k, and the gain is
+    // the average after each element is the exponential scan of
+    // (1-expCoeff)*in^2 (see expAvgSum512) plus the average before the
+    // register times expCoeff^(k+1), and the gain is
     // sqrt(desiredAvg)*rsqrt14(max(average, eps))
     float ap[5];
     expCoeffSetup(expCoeff, ap);
@@ -36148,8 +36149,8 @@ namespace EVM
     const __m512 a4 = _mm512_set1_ps(ap[2]);
     const __m512 a8 = _mm512_set1_ps(ap[3]);
     const __m512 a16 = _mm512_set1_ps(ap[4]);
-    // lane k is expCoeff^k
-    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
     const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
     const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36162,20 +36163,20 @@ namespace EVM
     __m512i last = _mm512_set1_epi32(15);
     __asm__("" : "+v"(last));
     __m512 avg = _mm512_set1_ps(initAvg); // average before the register
-    __m512 ld, s, pre, gn;
+    __m512 ld, s, cur, gn;
     int i = 0;
     for(; i<len-15; i+=16) // process 16 real elements per register
     {
       ld = _mm512_loadu_ps(&in[i]);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
           a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      cur = _mm512_fmadd_ps(pw, avg, s);
       avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_storeu_ps(&out[i], _mm512_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&15 == len%16), lane rem of pre is
-    // the average after the last element
+    // handle remaining elements (note len&15 == len%16), lane rem-1 of cur
+    // is the average after the last element
     const int rem = len&15;
     if(rem)
     {
@@ -36183,9 +36184,9 @@ namespace EVM
       ld = _mm512_maskz_loadu_ps(mk, &in[i]);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
           a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
-      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem), pre);
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      cur = _mm512_fmadd_ps(pw, avg, s);
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem-1), cur);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_mask_storeu_ps(&out[i], mk, _mm512_mul_ps(ld, gn));
     }
     initAvg = _mm512_cvtss_f32(avg); // the average for the next call
@@ -36207,8 +36208,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36221,18 +36222,18 @@ namespace EVM
     __m256i last = _mm256_set1_epi32(7);
     __asm__("" : "+x"(last));
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 ld, s, pre, gn;
+    __m256 ld, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
       ld = _mm256_loadu_ps(&in[i]);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      cur = _mm256_fmadd_ps(pw, avg, s);
       avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of cur is
     // the average after the last element
     const int rem = len&7;
     if(rem)
@@ -36241,9 +36242,9 @@ namespace EVM
           reinterpret_cast<__m256i const *>(masks[rem]));
       ld = _mm256_maskload_ps(&in[i], msk);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
-      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(rem));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      cur = _mm256_fmadd_ps(pw, avg, s);
+      avg = _mm256_permutevar8x32_ps(cur, _mm256_set1_epi32(rem-1));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
     }
     initAvg = _mm256_cvtss_f32(avg); // the average for the next call
@@ -36265,8 +36266,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36274,20 +36275,20 @@ namespace EVM
     // version
     const __m256 ep = _mm256_set1_ps(eps);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 ld, s, pre, gn;
+    __m256 ld, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
       ld = _mm256_loadu_ps(&in[i]);
       s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       // the last lane of s in every lane
       avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
           _mm256_permute2f128_ps(s, s, 0x11), 0xff));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of cur is
     // the average after the last element
     const int rem = len&7;
     if(rem)
@@ -36296,11 +36297,11 @@ namespace EVM
           reinterpret_cast<__m256i const *>(masks[rem]));
       ld = _mm256_maskload_ps(&in[i], msk);
       s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       alignas(32) float t[8];
-      _mm256_store_ps(t, pre);
-      avg = _mm256_set1_ps(t[rem]);
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_store_ps(t, cur);
+      avg = _mm256_set1_ps(t[rem-1]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
     }
     initAvg = _mm256_cvtss_f32(avg); // the average for the next call
@@ -36314,16 +36315,14 @@ namespace EVM
       const float eps)
   {
     const float ome = 1.0f-expCoeff;
-    float magSq, gain;
+    float magSq;
     for(int i=0; i<len; ++i)
     {
-      // compute the gain
-      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // update average magnitude squared
       magSq = in[i]*in[i];
       initAvg = expCoeff*initAvg+ome*magSq;
       // apply gain
-      out[i] = in[i]*gain;
+      out[i] = in[i]*sqrtf(desiredAvg/std::max(initAvg,eps));
     }
     return;
   }
@@ -36354,8 +36353,8 @@ namespace EVM
     const __m512 a4 = _mm512_set1_ps(ap[2]);
     const __m512 a8 = _mm512_set1_ps(ap[3]);
     const __m512 a16 = _mm512_set1_ps(ap[4]);
-    // lane k is expCoeff^k
-    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
     const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
     const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36376,7 +36375,7 @@ namespace EVM
     const __m512i ghi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
         13, 13, 14, 14, 15, 15);
     __m512 avg = _mm512_set1_ps(initAvg); // average before the register
-    __m512 l1, l2, re, im, s, pre, gn;
+    __m512 l1, l2, re, im, s, cur, gn;
     int i = 0;
     for(; i<len-15; i+=16) // process 16 complex elements per 2 registers
     {
@@ -36386,16 +36385,16 @@ namespace EVM
       im = _mm512_permutex2var_ps(l1, iim, l2);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
           _mm512_mul_ps(re, re))), a1, a2, a4, a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      cur = _mm512_fmadd_ps(pw, avg, s);
       avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
           _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
       _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]),
           _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
     }
     // the partial block, 1-15 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -36409,9 +36408,9 @@ namespace EVM
       im = _mm512_permutex2var_ps(l1, iim, l2);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
           _mm512_mul_ps(re, re))), a1, a2, a4, a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
-      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n), pre);
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      cur = _mm512_fmadd_ps(pw, avg, s);
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n-1), cur);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), m1,
           _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
       _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), m2,
@@ -36439,8 +36438,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36456,7 +36455,7 @@ namespace EVM
     const __m256i glo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
     const __m256i ghi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 l1, l2, re, im, s, pre, gn;
+    __m256 l1, l2, re, im, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
     {
@@ -36466,16 +36465,16 @@ namespace EVM
       im = _mm256_shuffle_ps(l1, l2, 0xdd);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
           _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      cur = _mm256_fmadd_ps(pw, avg, s);
       avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
           _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
       _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]),
           _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
     }
     // the partial block, 1-7 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -36490,9 +36489,9 @@ namespace EVM
       im = _mm256_shuffle_ps(l1, l2, 0xdd);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
           _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
-      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(n));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      cur = _mm256_fmadd_ps(pw, avg, s);
+      avg = _mm256_permutevar8x32_ps(cur, _mm256_set1_epi32(n-1));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
           _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
       _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), m2,
@@ -36520,8 +36519,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36529,7 +36528,7 @@ namespace EVM
     // version
     const __m256 ep = _mm256_set1_ps(eps);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 l1, l2, t1, t2, s, pre, gn;
+    __m256 l1, l2, t1, t2, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
     {
@@ -36541,11 +36540,11 @@ namespace EVM
           _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
           _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
       s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       // the last lane of s in every lane
       avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
           _mm256_permute2f128_ps(s, s, 0x11), 0xff));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       t1 = _mm256_unpacklo_ps(gn, gn);
       t2 = _mm256_unpackhi_ps(gn, gn);
       _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm256_mul_ps(l1,
@@ -36554,7 +36553,7 @@ namespace EVM
           _mm256_permute2f128_ps(t1, t2, 0x31)));
     }
     // the partial block, 1-7 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -36571,11 +36570,11 @@ namespace EVM
           _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
           _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
       s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       alignas(32) float t[8];
-      _mm256_store_ps(t, pre);
-      avg = _mm256_set1_ps(t[n]);
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_store_ps(t, cur);
+      avg = _mm256_set1_ps(t[n-1]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       t1 = _mm256_unpacklo_ps(gn, gn);
       t2 = _mm256_unpackhi_ps(gn, gn);
       _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
@@ -36597,11 +36596,11 @@ namespace EVM
     float magSq, gain;
     for(int i=0; i<len; ++i)
     {
-      // compute the gain
-      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // update average magnitude squared
       magSq = in[i].real()*in[i].real()+in[i].imag()*in[i].imag();
       initAvg = expCoeff*initAvg+ome*magSq;
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // apply gain
       out[i].real(in[i].real()*gain);
       out[i].imag(in[i].imag()*gain);
@@ -36634,8 +36633,8 @@ namespace EVM
     const __m512 a4 = _mm512_set1_ps(ap[2]);
     const __m512 a8 = _mm512_set1_ps(ap[3]);
     const __m512 a16 = _mm512_set1_ps(ap[4]);
-    // lane k is expCoeff^k
-    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
     const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
     const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36648,21 +36647,21 @@ namespace EVM
     __m512i last = _mm512_set1_epi32(15);
     __asm__("" : "+v"(last));
     __m512 avg = _mm512_set1_ps(initAvg); // average before the register
-    __m512 ld, s, pre, gn;
+    __m512 ld, s, cur, gn;
     int i = 0;
     for(; i<len-15; i+=16) // process 16 real elements per register
     {
       ld = _mm512_loadu_ps(&in[i]);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
           a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      cur = _mm512_fmadd_ps(pw, avg, s);
       avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_storeu_ps(&gains[i], gn);
       _mm512_storeu_ps(&out[i], _mm512_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&15 == len%16), lane rem of pre is
-    // the average after the last element
+    // handle remaining elements (note len&15 == len%16), lane rem-1 of cur
+    // is the average after the last element
     const int rem = len&15;
     if(rem)
     {
@@ -36670,9 +36669,9 @@ namespace EVM
       ld = _mm512_maskz_loadu_ps(mk, &in[i]);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_mul_ps(ld, ld)), a1, a2, a4,
           a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
-      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem), pre);
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      cur = _mm512_fmadd_ps(pw, avg, s);
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(rem-1), cur);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_mask_storeu_ps(&gains[i], mk, gn);
       _mm512_mask_storeu_ps(&out[i], mk, _mm512_mul_ps(ld, gn));
     }
@@ -36694,8 +36693,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36708,19 +36707,19 @@ namespace EVM
     __m256i last = _mm256_set1_epi32(7);
     __asm__("" : "+x"(last));
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 ld, s, pre, gn;
+    __m256 ld, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
       ld = _mm256_loadu_ps(&in[i]);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      cur = _mm256_fmadd_ps(pw, avg, s);
       avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&gains[i], gn);
       _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of cur is
     // the average after the last element
     const int rem = len&7;
     if(rem)
@@ -36729,9 +36728,9 @@ namespace EVM
           reinterpret_cast<__m256i const *>(masks[rem]));
       ld = _mm256_maskload_ps(&in[i], msk);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
-      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(rem));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      cur = _mm256_fmadd_ps(pw, avg, s);
+      avg = _mm256_permutevar8x32_ps(cur, _mm256_set1_epi32(rem-1));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&gains[i], msk, gn);
       _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
     }
@@ -36753,8 +36752,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36762,21 +36761,21 @@ namespace EVM
     // version
     const __m256 ep = _mm256_set1_ps(eps);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 ld, s, pre, gn;
+    __m256 ld, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
       ld = _mm256_loadu_ps(&in[i]);
       s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       // the last lane of s in every lane
       avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
           _mm256_permute2f128_ps(s, s, 0x11), 0xff));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&gains[i], gn);
       _mm256_storeu_ps(&out[i], _mm256_mul_ps(ld, gn));
     }
-    // handle remaining elements (note len&7 == len%8), lane rem of pre is
+    // handle remaining elements (note len&7 == len%8), lane rem-1 of cur is
     // the average after the last element
     const int rem = len&7;
     if(rem)
@@ -36785,11 +36784,11 @@ namespace EVM
           reinterpret_cast<__m256i const *>(masks[rem]));
       ld = _mm256_maskload_ps(&in[i], msk);
       s = expAvgSumAvx(_mm256_mul_ps(om, _mm256_mul_ps(ld, ld)), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       alignas(32) float t[8];
-      _mm256_store_ps(t, pre);
-      avg = _mm256_set1_ps(t[rem]);
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_store_ps(t, cur);
+      avg = _mm256_set1_ps(t[rem-1]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&gains[i], msk, gn);
       _mm256_maskstore_ps(&out[i], msk, _mm256_mul_ps(ld, gn));
     }
@@ -36807,11 +36806,11 @@ namespace EVM
     float magSq, gain;
     for(int i=0; i<len; ++i)
     {
-      // compute the gain
-      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // update average magnitude squared
       magSq = in[i]*in[i];
       initAvg = expCoeff*initAvg+ome*magSq;
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // apply gain
       out[i] = in[i]*gain;
       gains[i] = gain;
@@ -36844,8 +36843,8 @@ namespace EVM
     const __m512 a4 = _mm512_set1_ps(ap[2]);
     const __m512 a8 = _mm512_set1_ps(ap[3]);
     const __m512 a16 = _mm512_set1_ps(ap[4]);
-    // lane k is expCoeff^k
-    const __m512 pe = expAvgPow512(_mm512_set1_ps(1.0f), a1, a2, a4, a8);
+    // lane k is expCoeff^(k+1)
+    const __m512 pw = expAvgPow512(a1, a1, a2, a4, a8);
     const __m512 om = _mm512_set1_ps(1.0f-expCoeff);
     const __m512 sd = _mm512_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36866,7 +36865,7 @@ namespace EVM
     const __m512i ghi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
         13, 13, 14, 14, 15, 15);
     __m512 avg = _mm512_set1_ps(initAvg); // average before the register
-    __m512 l1, l2, re, im, s, pre, gn;
+    __m512 l1, l2, re, im, s, cur, gn;
     int i = 0;
     for(; i<len-15; i+=16) // process 16 complex elements per 2 registers
     {
@@ -36876,9 +36875,9 @@ namespace EVM
       im = _mm512_permutex2var_ps(l1, iim, l2);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
           _mm512_mul_ps(re, re))), a1, a2, a4, a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
+      cur = _mm512_fmadd_ps(pw, avg, s);
       avg = _mm512_fmadd_ps(a16, avg, _mm512_permutexvar_ps(last, s));
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_storeu_ps(&gains[i], gn);
       _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]),
           _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
@@ -36886,7 +36885,7 @@ namespace EVM
           _mm512_mul_ps(l2, _mm512_permutexvar_ps(ghi, gn)));
     }
     // the partial block, 1-15 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -36900,9 +36899,9 @@ namespace EVM
       im = _mm512_permutex2var_ps(l1, iim, l2);
       s = expAvgSum512(_mm512_mul_ps(om, _mm512_fmadd_ps(im, im,
           _mm512_mul_ps(re, re))), a1, a2, a4, a8);
-      pre = _mm512_fmadd_ps(pe, avg, laneShift512<1>(s));
-      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n), pre);
-      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, pre)));
+      cur = _mm512_fmadd_ps(pw, avg, s);
+      avg = _mm512_permutexvar_ps(_mm512_set1_epi32(n-1), cur);
+      gn = _mm512_mul_ps(sd, _mm512_rsqrt14_ps(_mm512_max_ps(ep, cur)));
       _mm512_mask_storeu_ps(&gains[i], mask16(n), gn);
       _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), m1,
           _mm512_mul_ps(l1, _mm512_permutexvar_ps(glo, gn)));
@@ -36927,8 +36926,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -36944,7 +36943,7 @@ namespace EVM
     const __m256i glo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
     const __m256i ghi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 l1, l2, re, im, s, pre, gn;
+    __m256 l1, l2, re, im, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
     {
@@ -36954,9 +36953,9 @@ namespace EVM
       im = _mm256_shuffle_ps(l1, l2, 0xdd);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
           _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
+      cur = _mm256_fmadd_ps(pw, avg, s);
       avg = _mm256_fmadd_ps(a8, avg, _mm256_permutevar8x32_ps(s, last));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&gains[i], gn);
       _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]),
           _mm256_mul_ps(l1, _mm256_permutevar8x32_ps(gn, glo)));
@@ -36964,7 +36963,7 @@ namespace EVM
           _mm256_mul_ps(l2, _mm256_permutevar8x32_ps(gn, ghi)));
     }
     // the partial block, 1-7 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -36979,9 +36978,9 @@ namespace EVM
       im = _mm256_shuffle_ps(l1, l2, 0xdd);
       s = expAvgSumAvx2(_mm256_mul_ps(om, _mm256_permutevar8x32_ps(
           _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re)), ord)), a1, a2, a4);
-      pre = _mm256_fmadd_ps(pe, avg, laneShiftAvx2<1>(s));
-      avg = _mm256_permutevar8x32_ps(pre, _mm256_set1_epi32(n));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      cur = _mm256_fmadd_ps(pw, avg, s);
+      avg = _mm256_permutevar8x32_ps(cur, _mm256_set1_epi32(n-1));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&gains[i], _mm256_load_si256(
           reinterpret_cast<__m256i const *>(masks[n])), gn);
       _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), m1,
@@ -37007,8 +37006,8 @@ namespace EVM
     const __m256 a2 = _mm256_set1_ps(ap[1]);
     const __m256 a4 = _mm256_set1_ps(ap[2]);
     const __m256 a8 = _mm256_set1_ps(ap[3]);
-    // lane k is expCoeff^k
-    const __m256 pe = expAvgPowAvx(_mm256_set1_ps(1.0f), a1, a2, a4);
+    // lane k is expCoeff^(k+1)
+    const __m256 pw = expAvgPowAvx(a1, a1, a2, a4);
     const __m256 om = _mm256_set1_ps(1.0f-expCoeff);
     const __m256 sd = _mm256_set1_ps(sqrtf(desiredAvg));
     // note: max_ps returns the second operand on a tie or NaN, so the
@@ -37016,7 +37015,7 @@ namespace EVM
     // version
     const __m256 ep = _mm256_set1_ps(eps);
     __m256 avg = _mm256_set1_ps(initAvg); // average before the register
-    __m256 l1, l2, t1, t2, s, pre, gn;
+    __m256 l1, l2, t1, t2, s, cur, gn;
     int i = 0;
     for(; i<len-7; i+=8) // process 8 complex elements per 2 registers
     {
@@ -37028,11 +37027,11 @@ namespace EVM
           _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
           _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
       s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       // the last lane of s in every lane
       avg = _mm256_add_ps(_mm256_mul_ps(a8, avg), _mm256_permute_ps(
           _mm256_permute2f128_ps(s, s, 0x11), 0xff));
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_storeu_ps(&gains[i], gn);
       t1 = _mm256_unpacklo_ps(gn, gn);
       t2 = _mm256_unpackhi_ps(gn, gn);
@@ -37042,7 +37041,7 @@ namespace EVM
           _mm256_permute2f128_ps(t1, t2, 0x31)));
     }
     // the partial block, 1-7 elements, with masks of twice as many floats
-    // (a zero mask reads and writes nothing), lane n of pre is the average
+    // (a zero mask reads and writes nothing), lane n-1 of cur is the average
     // after the last element
     if(i<len)
     {
@@ -37059,11 +37058,11 @@ namespace EVM
           _mm256_shuffle_ps(t1, t2, 0x88)), _mm256_mul_ps(
           _mm256_shuffle_ps(t1, t2, 0xdd), _mm256_shuffle_ps(t1, t2, 0xdd)));
       s = expAvgSumAvx(_mm256_mul_ps(om, t1), a1, a2, a4);
-      pre = _mm256_add_ps(_mm256_mul_ps(pe, avg), laneShiftAvx<1>(s));
+      cur = _mm256_add_ps(_mm256_mul_ps(pw, avg), s);
       alignas(32) float t[8];
-      _mm256_store_ps(t, pre);
-      avg = _mm256_set1_ps(t[n]);
-      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, pre)));
+      _mm256_store_ps(t, cur);
+      avg = _mm256_set1_ps(t[n-1]);
+      gn = _mm256_mul_ps(sd, _mm256_rsqrt_ps(_mm256_max_ps(ep, cur)));
       _mm256_maskstore_ps(&gains[i], _mm256_load_si256(
           reinterpret_cast<__m256i const *>(masks[n])), gn);
       t1 = _mm256_unpacklo_ps(gn, gn);
@@ -37087,11 +37086,11 @@ namespace EVM
     float magSq, gain;
     for(int i=0; i<len; ++i)
     {
-      // compute the gain
-      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // update average magnitude squared
       magSq = in[i].real()*in[i].real()+in[i].imag()*in[i].imag();
       initAvg = expCoeff*initAvg+ome*magSq;
+      // compute the gain
+      gain = sqrtf(desiredAvg/std::max(initAvg,eps));
       // apply gain
       out[i].real(in[i].real()*gain);
       out[i].imag(in[i].imag()*gain);
