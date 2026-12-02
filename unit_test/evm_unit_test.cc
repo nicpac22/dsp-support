@@ -2620,13 +2620,14 @@ static void checkFmmod(const char* name, const std::vector<TI>& src,
 }
 
 //==============================================================================
-// Summation test driver (sum, sumSqDiff)
+// Summation test driver (sum, sumSqDiff, normSq)
 //
 //   runEvm(a, b, len, res)  calls the EVM sum under test and puts its result
 //                           in res[0]; res[1] is a guard that must be left
 //                           untouched
 //   term(x, y)              the term of an element in double, from a[k] and
-//                           b[k] (a[k] for sum, |a[k]-b[k]|^2 for sumSqDiff)
+//                           b[k] (a[k] for sum, |a[k]-b[k]|^2 for sumSqDiff,
+//                           |a[k]|^2 for normSq)
 //   perElem                 float terms each component of the result adds per
 //                           element (2 for sumSqDiff, the squares of both
 //                           parts of the difference)
@@ -3630,11 +3631,24 @@ int main(int argc, char** argv)
       { EVM::mults(a, b, n, gSf, o); },
     [](int k){ return toCdbl(gAc[k]) * toCdbl(gBc[k]) * cdbl(gSf); });
 
-  check<float, complex<float>, complex<float> >("mults(float,complex)",
-    TOL_EXACT, Af, Bc,
-    [](const float* a, const complex<float>* b, int n, complex<float>* o)
+  check<complex<float>, float, complex<float> >("mults(complex,float)",
+    TOL_EXACT, Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
       { EVM::mults(a, b, n, gSf, o); },
-    [](int k){ return toCdbl(gAf[k]) * toCdbl(gBc[k]) * cdbl(gSf); });
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gBf[k]) * cdbl(gSf); });
+
+  // complex scale factors: two complex products, each rounded
+  check<complex<float>, complex<float>, complex<float> >(
+    "mults(complex,complex) cplx scale", TOL_EXACT, Ac, Bc,
+    [](const complex<float>* a, const complex<float>* b, int n, complex<float>* o)
+      { EVM::mults(a, b, n, gSc, o); },
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gBc[k]) * toCdbl(gSc); });
+
+  check<complex<float>, float, complex<float> >(
+    "mults(complex,float) cplx scale", TOL_EXACT, Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
+      { EVM::mults(a, b, n, gSc, o); },
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gSc) * toCdbl(gBf[k]); });
 
   //--- multcs : out = in1 * conj(in2) * scale -------------------------------
   printf("\nmultcs\n");
@@ -4685,6 +4699,59 @@ int main(int argc, char** argv)
     else
       printf("  %-34s skipped (icpx default versions)\n",
              "nmag ... nmagnr special");
+  }
+
+  //--- normSq : sum of |in|^2 -----------------------------------------------
+  // the complex overloads add the squares of both parts (2 terms per
+  // element); the AVX and default versions round each square before adding
+  // it (1 extra rounding).  NaN gives NaN, and -INF or a value whose square
+  // overflows gives +INF
+  printf("\nnormSq\n");
+  {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    checkSum<float>("normSq(float)", Af, Bf,
+      [](const float* a, const float*, int n, float* r)
+        { EVM::normSq(a, n, r[0]); },
+      [](const float x, const float){ return cdbl(std::norm(toCdbl(x))); },
+      1, 1,
+      [=](const int pass, cdbl& want)
+        {
+          want = (pass == 0) ? cdbl(nan, 0.0) : cdbl(inf, 0.0);
+          return (pass == 0) ? nan : -inf;
+        });
+    checkSum<float>("normSq(float) by value", Af, Bf,
+      [](const float* a, const float*, int n, float* r)
+        { r[0] = EVM::normSq(a, n); },
+      [](const float x, const float){ return cdbl(std::norm(toCdbl(x))); },
+      1, 1,
+      [=](const int pass, cdbl& want)
+        {
+          want = (pass == 0) ? cdbl(nan, 0.0) : cdbl(inf, 0.0);
+          return (pass == 0) ? -nan : -2e19f;
+        });
+    checkSum<float>("normSq(complex)", Ac, Bc,
+      [](const complex<float>* a, const complex<float>*, int n, float* r)
+        { EVM::normSq(a, n, r[0]); },
+      [](const complex<float> x, const complex<float>)
+        { return cdbl(std::norm(toCdbl(x))); }, 2, 1,
+      [=](const int pass, cdbl& want)
+        {
+          want = (pass == 0) ? cdbl(nan, 0.0) : cdbl(inf, 0.0);
+          return (pass == 0) ? complex<float>(0.5f, nan) :
+                               complex<float>(1.0f, -inf);
+        });
+    checkSum<float>("normSq(complex) by value", Ac, Bc,
+      [](const complex<float>* a, const complex<float>*, int n, float* r)
+        { r[0] = EVM::normSq(a, n); },
+      [](const complex<float> x, const complex<float>)
+        { return cdbl(std::norm(toCdbl(x))); }, 2, 1,
+      [=](const int pass, cdbl& want)
+        {
+          want = (pass == 0) ? cdbl(nan, 0.0) : cdbl(inf, 0.0);
+          return (pass == 0) ? complex<float>(nan, -1.0f) :
+                               complex<float>(-3e19f, 0.5f);
+        });
   }
 
   //--- sum, sumSqDiff : sums of a buffer ------------------------------------

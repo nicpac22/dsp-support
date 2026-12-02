@@ -300,8 +300,7 @@
 //        a fast reciprocal approximation
 //    magSqDiff = magnitude squared of the difference of two complex-valued
 //        input buffers, i.e. |in1-in2|^2
-//    normSq = compute the Euclidean norm squared of an input buffer or the
-//        product of two input buffers
+//    normSq = compute the Euclidean norm squared of an input buffer
 //
 //  Summation:
 //    sum = sum of elements in a buffer
@@ -784,8 +783,13 @@ namespace EVM
   inline void mults(complex<float> const * const in1,
       complex<float> const * const in2, const int len, const float scale,
       complex<float> * const out);
-  inline void mults(float const * const in1, complex<float> const * const in2,
+  inline void mults(complex<float> const * const in1,
+      complex<float> const * const in2, const int len,
+      const complex<float> scale, complex<float> * const out);
+  inline void mults(complex<float> const * const in1, float const * const in2,
       const int len, const float scale, complex<float> * const out);
+  inline void mults(complex<float> const * const in1, float const * const in2,
+      const int len, const complex<float> scale, complex<float> * const out);
   // Point by point complex conjugate multiply of two input buffers with a
   // constant scale factor.  The output buffer may be the same as one of the
   // input buffers.
@@ -5100,10 +5104,180 @@ namespace EVM
     for(int i=0; i<len; ++i) out[i] = in1[i]*in2[i]*scale;
   }
 
-  // real x complex x scale
+  // complex x complex x complex scale
+  #if !defined(DISABLE_AVX512) // AVX512 complex x complex x complex scale
+  __attribute__((__target__("avx512f")))
+  inline void mults(complex<float> const * const in1,
+      complex<float> const * const in2, const int len,
+      const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, sh, re, im;
+    const __m512 scr = _mm512_set1_ps(scale.real());
+    const __m512 sci = _mm512_set1_ps(scale.imag());
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per register
+    {
+      ld1 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));// A
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in2[i]));// B
+      sh = _mm512_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai7,Ar7]
+      im = _mm512_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi7,Bi7]
+      re = _mm512_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br7,Br7]
+      ld2 = _mm512_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai7*Bi7,Ar7*Bi7]
+      ld1 = _mm512_fmaddsub_ps(re, ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi7]
+      // then P*scale, as in scale() with a complex scale factor
+      sh = _mm512_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi7,Pr7]
+      ld2 = _mm512_mul_ps(sh, sci); // [Pi0*Si,Pr0*Si,...,Pi7*Si,Pr7*Si]
+      ld1 = _mm512_fmaddsub_ps(scr, ld1, ld2);// [Sr*Pr0-Si*Pi0,Sr*Pi0+Si*Pr0]
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // each complex is 2 floats, so double rem
+      const __mmask16 mk = mask16(rem<<1);
+      ld1 = _mm512_maskz_loadu_ps(mk, reinterpret_cast<float const *>(
+          &in1[i])); // A
+      ld2 = _mm512_maskz_loadu_ps(mk, reinterpret_cast<float const *>(
+          &in2[i])); // B
+      sh = _mm512_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai7,Ar7]
+      im = _mm512_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi7,Bi7]
+      re = _mm512_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br7,Br7]
+      ld2 = _mm512_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai7*Bi7,Ar7*Bi7]
+      ld1 = _mm512_fmaddsub_ps(re, ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi7]
+      sh = _mm512_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi7,Pr7]
+      ld2 = _mm512_mul_ps(sh, sci); // [Pi0*Si,Pr0*Si,...,Pi7*Si,Pr7*Si]
+      ld1 = _mm512_fmaddsub_ps(scr, ld1, ld2);// [Sr*Pr0-Si*Pi0,Sr*Pi0+Si*Pr0]
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld1);
+    }
+    return;
+  }
+  #endif // end AVX512 complex x complex x complex scale
+  #if !defined(DISABLE_AVX2) // AVX2 complex x complex x complex scale
+  __attribute__((__target__("avx2,fma")))
+  inline void mults(complex<float> const * const in1,
+      complex<float> const * const in2, const int len,
+      const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, sh, re, im;
+    const __m256 scr = _mm256_set1_ps(scale.real());
+    const __m256 sci = _mm256_set1_ps(scale.imag());
+    int i = 0;
+    for(; i<len-3; i+=4) // process 4 complex elements per register
+    {
+      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));// A
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));// B
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      im = _mm256_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi3,Bi3]
+      re = _mm256_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br3,Br3]
+      ld2 = _mm256_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai3*Bi3,Ar3*Bi3]
+      ld1 = _mm256_fmaddsub_ps(re, ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi3]
+      // then P*scale, as in scale() with a complex scale factor
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi3,Pr3]
+      ld2 = _mm256_mul_ps(sh, sci); // [Pi0*Si,Pr0*Si,...,Pi3*Si,Pr3*Si]
+      ld1 = _mm256_fmaddsub_ps(scr, ld1, ld2);// [Sr*Pr0-Si*Pi0,Sr*Pi0+Si*Pr0]
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
+    }
+    // handle remaining elements (note len&3 == len%4)
+    const int rem = len&3;
+    if(rem)
+    {
+      // 2 floats per complex, so double rem for mask
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem<<1]));
+      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+          msk);
+      ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in2[i]),
+          msk);
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      im = _mm256_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi3,Bi3]
+      re = _mm256_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br3,Br3]
+      ld2 = _mm256_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai3*Bi3,Ar3*Bi3]
+      ld1 = _mm256_fmaddsub_ps(re, ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi3]
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi3,Pr3]
+      ld2 = _mm256_mul_ps(sh, sci); // [Pi0*Si,Pr0*Si,...,Pi3*Si,Pr3*Si]
+      ld1 = _mm256_fmaddsub_ps(scr, ld1, ld2);// [Sr*Pr0-Si*Pi0,Sr*Pi0+Si*Pr0]
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
+    }
+    return;
+  }
+  #endif // end AVX2 complex x complex x complex scale
+  #if !defined(DISABLE_AVX) // AVX complex x complex x complex scale
+  __attribute__((__target__("avx")))
+  inline void mults(complex<float> const * const in1,
+      complex<float> const * const in2, const int len,
+      const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, sh, re, im;
+    const __m256 scr = _mm256_set1_ps(scale.real());
+    const __m256 sci = _mm256_set1_ps(scale.imag());
+    int i = 0;
+    for(; i<len-3; i+=4) // process 4 complex elements per register
+    {
+      ld1 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));// A
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));// B
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      im = _mm256_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi3,Bi3]
+      re = _mm256_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br3,Br3]
+      ld2 = _mm256_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai3*Bi3,Ar3*Bi3]
+      ld1 = _mm256_mul_ps(ld1, re); // [Ar0*Br0,Ai0*Br0,...,Ar3*Br3,Ai3*Br3]
+      ld1 = _mm256_addsub_ps(ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi3]
+      // then P*scale, as in scale() with a complex scale factor
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi3,Pr3]
+      ld1 = _mm256_mul_ps(ld1, scr); // [Pr0*Sr,Pi0*Sr,...,Pr3*Sr,Pi3*Sr]
+      ld2 = _mm256_mul_ps(sh, sci);  // [Pi0*Si,Pr0*Si,...,Pi3*Si,Pr3*Si]
+      ld1 = _mm256_addsub_ps(ld1, ld2);// [Pr0*Sr-Pi0*Si,Pi0*Sr+Pr0*Si]
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld1);
+    }
+    // handle remaining elements (note len&3 == len%4)
+    const int rem = len&3;
+    if(rem)
+    {
+      // 2 floats per complex, so double rem for mask
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem<<1]));
+      ld1 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+          msk);
+      ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in2[i]),
+          msk);
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      im = _mm256_movehdup_ps(ld2); // [Bi0,Bi0,Bi1,Bi1,...,Bi3,Bi3]
+      re = _mm256_moveldup_ps(ld2); // [Br0,Br0,Br1,Br1,...,Br3,Br3]
+      ld2 = _mm256_mul_ps(sh, im);  // [Ai0*Bi0,Ar0*Bi0,...,Ai3*Bi3,Ar3*Bi3]
+      ld1 = _mm256_mul_ps(ld1, re); // [Ar0*Br0,Ai0*Br0,...,Ar3*Br3,Ai3*Br3]
+      ld1 = _mm256_addsub_ps(ld1, ld2); // P = A*B, [Pr0,Pi0,...,Pi3]
+      sh = _mm256_shuffle_ps(ld1, ld1, 0xb1); // [Pi0,Pr0,Pi1,Pr1,...,Pi3,Pr3]
+      ld1 = _mm256_mul_ps(ld1, scr); // [Pr0*Sr,Pi0*Sr,...,Pr3*Sr,Pi3*Sr]
+      ld2 = _mm256_mul_ps(sh, sci);  // [Pi0*Si,Pr0*Si,...,Pi3*Si,Pr3*Si]
+      ld1 = _mm256_addsub_ps(ld1, ld2);// [Pr0*Sr-Pi0*Si,Pi0*Sr+Pr0*Si]
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk, ld1);
+    }
+    return;
+  }
+  #endif // end AVX complex x complex x complex scale
+  __attribute__((__target__("default"))) // default
+  inline void mults(complex<float> const * const in1,
+      complex<float> const * const in2, const int len,
+      const complex<float> scale, complex<float> * const out)
+  {
+    float re, im;
+    for(int i=0; i<len; ++i)
+    {
+      re = in1[i].real()*in2[i].real()-in1[i].imag()*in2[i].imag();
+      im = in1[i].real()*in2[i].imag()+in1[i].imag()*in2[i].real();
+      out[i].real(re*scale.real()-im*scale.imag());
+      out[i].imag(re*scale.imag()+im*scale.real());
+    }
+    return;
+  }
+
+  // complex x real x scale
   #if !defined(DISABLE_AVX512)
   __attribute__((__target__("avx512f")))
-  inline void mults(float const * const in1, complex<float> const * const in2,
+  inline void mults(complex<float> const * const in1, float const * const in2,
       const int len, const float scale, complex<float> * const out)
   {
     if(len<=0) return;
@@ -5115,10 +5289,10 @@ namespace EVM
     int i = 0;
     for(; i<len-15; i+=16) // process 16 real elements per register
     {
-      ld1 = _mm512_loadu_ps(&in1[i]);
+      ld1 = _mm512_loadu_ps(&in2[i]);
       ld1 = _mm512_mul_ps(ld1, sca);
-      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
-      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in2[i+8]));
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
       sc = _mm512_permutexvar_ps(p1, ld1);
       ld1 = _mm512_permutexvar_ps(p2, ld1);
       ld2 = _mm512_mul_ps(ld2, sc);
@@ -5131,11 +5305,11 @@ namespace EVM
     if(rem>8) // if remainder is > 8, need 2 registers worth
     {
       const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
-      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in1[i]);
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
       ld1 = _mm512_mul_ps(ld1, sca);
-      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
       ld3 = _mm512_maskz_loadu_ps(mk,
-          reinterpret_cast<float const *>(&in2[i+8]));
+          reinterpret_cast<float const *>(&in1[i+8]));
       sc = _mm512_permutexvar_ps(p1, ld1);
       ld1 = _mm512_permutexvar_ps(p2, ld1);
       ld2 = _mm512_mul_ps(ld2, sc);
@@ -5147,20 +5321,20 @@ namespace EVM
     else if(rem)
     {
       const __mmask16 mk = mask16(rem<<1); // 2 floats per complex 
-      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in1[i]);
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
       ld1 = _mm512_mul_ps(ld1, sca);
       ld2 = _mm512_maskz_loadu_ps(mk,
-          reinterpret_cast<float const *>(&in2[i]));
+          reinterpret_cast<float const *>(&in1[i]));
       sc = _mm512_permutexvar_ps(p1, ld1);
       ld2 = _mm512_mul_ps(ld2, sc);
       _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
     }
     return;
   }
-  #endif // end AVX512 real x complex x scale
-  #if !defined(DISABLE_AVX2) // AVX2 real x complex x scale
+  #endif // end AVX512 complex x real x scale
+  #if !defined(DISABLE_AVX2) // AVX2 complex x real x scale
   __attribute__((__target__("avx2")))
-  inline void mults(float const * const in1, complex<float> const * const in2,
+  inline void mults(complex<float> const * const in1, float const * const in2,
       const int len, const float scale, complex<float> * const out)
   {
     if(len<=0) return;
@@ -5171,10 +5345,10 @@ namespace EVM
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
-      ld1 = _mm256_loadu_ps(&in1[i]);
+      ld1 = _mm256_loadu_ps(&in2[i]);
       ld1 = _mm256_mul_ps(ld1, sca);
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
-      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i+4]));
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
       sc = _mm256_permutevar8x32_ps(ld1, p1);
       ld1 = _mm256_permutevar8x32_ps(ld1, p2);
       ld2 = _mm256_mul_ps(ld2, sc);
@@ -5189,15 +5363,15 @@ namespace EVM
       // note msk2 accounts for 2 reals per element for the complex buffer
       const __m256i msk1 = _mm256_load_si256(
           reinterpret_cast<__m256i const *>(masks[rem]));
-      ld1 = _mm256_maskload_ps(&in1[i], msk1);
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
       ld1 = _mm256_mul_ps(ld1, sca);
       if(rem>4) // if remainder is > 4, need 2 registers worth
       {
         const __m256i msk2 = _mm256_load_si256(
             reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
-        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
         ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
-            &in2[i+4]), msk2);
+            &in1[i+4]), msk2);
         sc = _mm256_permutevar8x32_ps(ld1, p1);
         ld1 = _mm256_permutevar8x32_ps(ld1, p2);
         ld2 = _mm256_mul_ps(ld2, sc);
@@ -5210,7 +5384,7 @@ namespace EVM
       {
         const __m256i msk2 = _mm256_load_si256(
             reinterpret_cast<__m256i const *>(masks[rem<<1]));
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in2[i]),
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
             msk2);
         sc = _mm256_permutevar8x32_ps(ld1, p1);
         ld2 = _mm256_mul_ps(ld2, sc);
@@ -5220,10 +5394,10 @@ namespace EVM
     }
     return;
   }
-  #endif // end AVX2 real x complex x scale
-  #if !defined(DISABLE_AVX) // AVX real x complex x scale
+  #endif // end AVX2 complex x real x scale
+  #if !defined(DISABLE_AVX) // AVX complex x real x scale
   __attribute__((__target__("avx")))
-  inline void mults(float const * const in1, complex<float> const * const in2,
+  inline void mults(complex<float> const * const in1, float const * const in2,
       const int len, const float scale, complex<float> * const out)
   {
     if(len<=0) return;
@@ -5232,10 +5406,10 @@ namespace EVM
     int i = 0;
     for(; i<len-7; i+=8) // process 8 real elements per register
     {
-      ld1 = _mm256_loadu_ps(&in1[i]);
+      ld1 = _mm256_loadu_ps(&in2[i]);
       ld1 = _mm256_mul_ps(ld1, sca);
-      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
-      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i+4]));
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
       sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
       ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
       sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
@@ -5252,15 +5426,15 @@ namespace EVM
       // note msk2 accounts for 2 reals per element for the complex buffer
       const __m256i msk1 = _mm256_load_si256(
           reinterpret_cast<__m256i const *>(masks[rem]));
-      ld1 = _mm256_maskload_ps(&in1[i], msk1);
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
       ld1 = _mm256_mul_ps(ld1, sca);
       if(rem>4) // if remainder is > 4, need 2 registers worth
       {
         const __m256i msk2 = _mm256_load_si256(
            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
-        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in2[i]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
         ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
-            &in2[i+4]), msk2);
+            &in1[i+4]), msk2);
         sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
         ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
         sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
@@ -5275,7 +5449,7 @@ namespace EVM
       {
         const __m256i msk2 = _mm256_load_si256(
             reinterpret_cast<__m256i const *>(masks[rem<<1]));
-        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in2[i]),
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
             msk2);
         sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
         ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
@@ -5287,12 +5461,247 @@ namespace EVM
     }
     return;
   }
-  #endif // end AVX real x complex x scale
-  __attribute__((__target__("default"))) // default real x complex x scale
-  inline void mults(float const * const in1, complex<float> const * const in2,
+  #endif // end AVX complex x real x scale
+  __attribute__((__target__("default"))) // default complex x real x scale
+  inline void mults(complex<float> const * const in1, float const * const in2,
       const int len, const float scale, complex<float> * const out)
   {
     for(int i=0; i<len; ++i) out[i] = in1[i]*in2[i]*scale;
+  }
+
+  // complex x real x complex scale
+  #if !defined(DISABLE_AVX512) // AVX512 complex x real x complex scale
+  __attribute__((__target__("avx512f")))
+  inline void mults(complex<float> const * const in1, float const * const in2,
+      const int len, const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, ld3, sh;
+    const __m512 scr = _mm512_set1_ps(scale.real());
+    const __m512 sci = _mm512_set1_ps(scale.imag());
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      // in1*scale, as in scale() with a complex scale factor
+      sh = _mm512_shuffle_ps(ld2, ld2, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai7,Ar7]
+      ld2 = _mm512_fmaddsub_ps(scr, ld2, _mm512_mul_ps(sh, sci));
+      sh = _mm512_shuffle_ps(ld3, ld3, 0xb1);
+      ld3 = _mm512_fmaddsub_ps(scr, ld3, _mm512_mul_ps(sh, sci));
+      // then times in2, each real repeated for both parts of its element
+      sh = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      ld2 = _mm512_mul_ps(ld2, sh);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld3);
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      sh = _mm512_shuffle_ps(ld2, ld2, 0xb1);
+      ld2 = _mm512_fmaddsub_ps(scr, ld2, _mm512_mul_ps(sh, sci));
+      sh = _mm512_shuffle_ps(ld3, ld3, 0xb1);
+      ld3 = _mm512_fmaddsub_ps(scr, ld3, _mm512_mul_ps(sh, sci));
+      sh = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      ld2 = _mm512_mul_ps(ld2, sh);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), mk,
+          ld3);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      sh = _mm512_shuffle_ps(ld2, ld2, 0xb1);
+      ld2 = _mm512_fmaddsub_ps(scr, ld2, _mm512_mul_ps(sh, sci));
+      sh = _mm512_permutexvar_ps(p1, ld1);
+      ld2 = _mm512_mul_ps(ld2, sh);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
+    }
+    return;
+  }
+  #endif // end AVX512 complex x real x complex scale
+  #if !defined(DISABLE_AVX2) // AVX2 complex x real x complex scale
+  __attribute__((__target__("avx2,fma")))
+  inline void mults(complex<float> const * const in1, float const * const in2,
+      const int len, const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sh;
+    const __m256 scr = _mm256_set1_ps(scale.real());
+    const __m256 sci = _mm256_set1_ps(scale.imag());
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in1*scale, as in scale() with a complex scale factor
+      sh = _mm256_shuffle_ps(ld2, ld2, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      ld2 = _mm256_fmaddsub_ps(scr, ld2, _mm256_mul_ps(sh, sci));
+      sh = _mm256_shuffle_ps(ld3, ld3, 0xb1);
+      ld3 = _mm256_fmaddsub_ps(scr, ld3, _mm256_mul_ps(sh, sci));
+      // then times in2, each real repeated for both parts of its element
+      sh = _mm256_permutevar8x32_ps(ld1, p1);
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+      ld2 = _mm256_mul_ps(ld2, sh);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sh = _mm256_shuffle_ps(ld2, ld2, 0xb1);
+        ld2 = _mm256_fmaddsub_ps(scr, ld2, _mm256_mul_ps(sh, sci));
+        sh = _mm256_shuffle_ps(ld3, ld3, 0xb1);
+        ld3 = _mm256_fmaddsub_ps(scr, ld3, _mm256_mul_ps(sh, sci));
+        sh = _mm256_permutevar8x32_ps(ld1, p1);
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+        ld2 = _mm256_mul_ps(ld2, sh);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2,
+            ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        sh = _mm256_shuffle_ps(ld2, ld2, 0xb1);
+        ld2 = _mm256_fmaddsub_ps(scr, ld2, _mm256_mul_ps(sh, sci));
+        sh = _mm256_permutevar8x32_ps(ld1, p1);
+        ld2 = _mm256_mul_ps(ld2, sh);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2,
+            ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX2 complex x real x complex scale
+  #if !defined(DISABLE_AVX) // AVX complex x real x complex scale
+  __attribute__((__target__("avx")))
+  inline void mults(complex<float> const * const in1, float const * const in2,
+      const int len, const complex<float> scale, complex<float> * const out)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sh, sc1, sc2;
+    const __m256 scr = _mm256_set1_ps(scale.real());
+    const __m256 sci = _mm256_set1_ps(scale.imag());
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in1*scale, as in scale() with a complex scale factor
+      sh = _mm256_shuffle_ps(ld2, ld2, 0xb1); // [Ai0,Ar0,Ai1,Ar1,...,Ai3,Ar3]
+      ld2 = _mm256_addsub_ps(_mm256_mul_ps(ld2, scr), _mm256_mul_ps(sh, sci));
+      sh = _mm256_shuffle_ps(ld3, ld3, 0xb1);
+      ld3 = _mm256_addsub_ps(_mm256_mul_ps(ld3, scr), _mm256_mul_ps(sh, sci));
+      // then times in2, each real repeated for both parts of its element
+      sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+      sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+      sc2 = _mm256_permute2f128_ps(sc2, ld1, 0x31); // [4,4,5,5,6,6,7,7]
+      ld2 = _mm256_mul_ps(ld2, sc1);
+      ld3 = _mm256_mul_ps(ld3, sc2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+      sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+           reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc2 = _mm256_permute2f128_ps(sc2, ld1, 0x31); // [4,4,5,5,6,6,7,7]
+        sh = _mm256_shuffle_ps(ld2, ld2, 0xb1);
+        ld2 = _mm256_addsub_ps(_mm256_mul_ps(ld2, scr),
+            _mm256_mul_ps(sh, sci));
+        sh = _mm256_shuffle_ps(ld3, ld3, 0xb1);
+        ld3 = _mm256_addsub_ps(_mm256_mul_ps(ld3, scr),
+            _mm256_mul_ps(sh, sci));
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        ld3 = _mm256_mul_ps(ld3, sc2);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2,
+            ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        sh = _mm256_shuffle_ps(ld2, ld2, 0xb1);
+        ld2 = _mm256_addsub_ps(_mm256_mul_ps(ld2, scr),
+            _mm256_mul_ps(sh, sci));
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2,
+            ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX complex x real x complex scale
+  __attribute__((__target__("default"))) // default
+  inline void mults(complex<float> const * const in1, float const * const in2,
+      const int len, const complex<float> scale, complex<float> * const out)
+  {
+    float re, im;
+    for(int i=0; i<len; ++i)
+    {
+      re = (in1[i].real()*scale.real()-in1[i].imag()*scale.imag())*in2[i];
+      im = (in1[i].real()*scale.imag()+in1[i].imag()*scale.real())*in2[i];
+      out[i].real(re);
+      out[i].imag(im);
+    }
+    return;
   }
 
   // complex x conj(complex) x scale
@@ -27667,6 +28076,625 @@ namespace EVM
     }
     return;
   }
+
+  //================================================//
+  // Euclidean Norm Squared Function Implementation //
+  //================================================//
+  // Euclidean norm squared of real-valued buffer
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void normSq(float const * const in, const int len, float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: with a single accumulator every FMA waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two FMA units (4 of them take the remaining
+    // registers)
+    __m512 sum0 = _mm512_setzero_ps();
+    __m512 sum1 = sum0;
+    __m512 sum2 = sum0;
+    __m512 sum3 = sum0;
+    __m512 ld;
+    int i = 0;
+    if(len > 127)
+    {
+      __m512 sum4 = sum0;
+      __m512 sum5 = sum0;
+      __m512 sum6 = sum0;
+      __m512 sum7 = sum0;
+      for(; i<len-127; i+=128) // process 8 registers (128 real elements)
+      {
+        ld = _mm512_loadu_ps(&in[i]);
+        sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+        ld = _mm512_loadu_ps(&in[i+16]);
+        sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+        ld = _mm512_loadu_ps(&in[i+32]);
+        sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+        ld = _mm512_loadu_ps(&in[i+48]);
+        sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+        ld = _mm512_loadu_ps(&in[i+64]);
+        sum4 = _mm512_fmadd_ps(ld, ld, sum4);
+        ld = _mm512_loadu_ps(&in[i+80]);
+        sum5 = _mm512_fmadd_ps(ld, ld, sum5);
+        ld = _mm512_loadu_ps(&in[i+96]);
+        sum6 = _mm512_fmadd_ps(ld, ld, sum6);
+        ld = _mm512_loadu_ps(&in[i+112]);
+        sum7 = _mm512_fmadd_ps(ld, ld, sum7);
+      }
+      sum0 = _mm512_add_ps(sum0, sum4);
+      sum1 = _mm512_add_ps(sum1, sum5);
+      sum2 = _mm512_add_ps(sum2, sum6);
+      sum3 = _mm512_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(len&64) // 4 registers (64 real elements)
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+      ld = _mm512_loadu_ps(&in[i+16]);
+      sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+      ld = _mm512_loadu_ps(&in[i+32]);
+      sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+      ld = _mm512_loadu_ps(&in[i+48]);
+      sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+      i += 64;
+    }
+    if(len&32) // 2 registers (32 real elements)
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+      ld = _mm512_loadu_ps(&in[i+16]);
+      sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+      i += 32;
+    }
+    if(len&16) // 1 register (16 real elements)
+    {
+      ld = _mm512_loadu_ps(&in[i]);
+      sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+      i += 16;
+    }
+    // handle remaining elements in partial register (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem)
+    {
+      ld = _mm512_maskz_loadu_ps(mask16(rem), &in[i]);
+      sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+    }
+    sum0 = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
+    out = _mm512_reduce_add_ps(sum0);
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void normSq(float const * const in, const int len, float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: with a single accumulator every FMA waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two FMA units (4 of them take the remaining
+    // registers)
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = sum0;
+    __m256 sum2 = sum0;
+    __m256 sum3 = sum0;
+    __m256 ld;
+    __m128 hs;  // horizontal sum to finish the sum
+    int i = 0;
+    if(len > 63)
+    {
+      __m256 sum4 = sum0;
+      __m256 sum5 = sum0;
+      __m256 sum6 = sum0;
+      __m256 sum7 = sum0;
+      for(; i<len-63; i+=64) // process 8 registers (64 real elements)
+      {
+        ld = _mm256_loadu_ps(&in[i]);
+        sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+        ld = _mm256_loadu_ps(&in[i+8]);
+        sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+        ld = _mm256_loadu_ps(&in[i+16]);
+        sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+        ld = _mm256_loadu_ps(&in[i+24]);
+        sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+        ld = _mm256_loadu_ps(&in[i+32]);
+        sum4 = _mm256_fmadd_ps(ld, ld, sum4);
+        ld = _mm256_loadu_ps(&in[i+40]);
+        sum5 = _mm256_fmadd_ps(ld, ld, sum5);
+        ld = _mm256_loadu_ps(&in[i+48]);
+        sum6 = _mm256_fmadd_ps(ld, ld, sum6);
+        ld = _mm256_loadu_ps(&in[i+56]);
+        sum7 = _mm256_fmadd_ps(ld, ld, sum7);
+      }
+      sum0 = _mm256_add_ps(sum0, sum4);
+      sum1 = _mm256_add_ps(sum1, sum5);
+      sum2 = _mm256_add_ps(sum2, sum6);
+      sum3 = _mm256_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(len&32) // 4 registers (32 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+      ld = _mm256_loadu_ps(&in[i+8]);
+      sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+      ld = _mm256_loadu_ps(&in[i+16]);
+      sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+      ld = _mm256_loadu_ps(&in[i+24]);
+      sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+      i += 32;
+    }
+    if(len&16) // 2 registers (16 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+      ld = _mm256_loadu_ps(&in[i+8]);
+      sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+      i += 16;
+    }
+    if(len&8) // 1 register (8 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+      i += 8;
+    }
+    // handle remaining elements in partial register (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+    }
+    sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    // horizontal sum
+    hs = _mm256_extractf128_ps(sum0, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum0), hs); // [0+4, 1+5, 2+6, 3+7]
+    hs = _mm_add_ps(hs, _mm_movehl_ps(hs, hs)); // [0+4+2+6, 1+5+3+7, ...]
+    hs = _mm_add_ss(hs, _mm_movehdup_ps(hs));   // [0+1+2+3+4+5+6+7, ...]
+    out = _mm_cvtss_f32(hs); // extract the first element in the register
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void normSq(float const * const in, const int len, float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: with a single accumulator every add waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two add units (4 of them take the remaining
+    // registers)
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = sum0;
+    __m256 sum2 = sum0;
+    __m256 sum3 = sum0;
+    __m256 ld;
+    __m128 hs;  // horizontal sum to finish the sum
+    int i = 0;
+    if(len > 63)
+    {
+      __m256 sum4 = sum0;
+      __m256 sum5 = sum0;
+      __m256 sum6 = sum0;
+      __m256 sum7 = sum0;
+      for(; i<len-63; i+=64) // process 8 registers (64 real elements)
+      {
+        ld = _mm256_loadu_ps(&in[i]);
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+8]);
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+16]);
+        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+24]);
+        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+32]);
+        sum4 = _mm256_add_ps(sum4, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+40]);
+        sum5 = _mm256_add_ps(sum5, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+48]);
+        sum6 = _mm256_add_ps(sum6, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&in[i+56]);
+        sum7 = _mm256_add_ps(sum7, _mm256_mul_ps(ld, ld));
+      }
+      sum0 = _mm256_add_ps(sum0, sum4);
+      sum1 = _mm256_add_ps(sum1, sum5);
+      sum2 = _mm256_add_ps(sum2, sum6);
+      sum3 = _mm256_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(len&32) // 4 registers (32 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&in[i+8]);
+      sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&in[i+16]);
+      sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&in[i+24]);
+      sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+      i += 32;
+    }
+    if(len&16) // 2 registers (16 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&in[i+8]);
+      sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+      i += 16;
+    }
+    if(len&8) // 1 register (8 real elements)
+    {
+      ld = _mm256_loadu_ps(&in[i]);
+      sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+      i += 8;
+    }
+    // handle remaining elements in partial register (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&in[i], msk);
+      sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+    }
+    sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    // horizontal sum
+    hs = _mm256_extractf128_ps(sum0, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum0), hs); // [0+4, 1+5, 2+6, 3+7]
+    hs = _mm_add_ps(hs, _mm_movehl_ps(hs, hs)); // [0+4+2+6, 1+5+3+7, ...]
+    hs = _mm_add_ss(hs, _mm_movehdup_ps(hs));   // [0+1+2+3+4+5+6+7, ...]
+    out = _mm_cvtss_f32(hs); // extract the first element in the register
+    return;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void normSq(float const * const in, const int len, float &out)
+  {
+    out = 0.0f;
+    for(int i=0; i<len; ++i) out += in[i]*in[i];
+    return;
+  }
+  inline float normSq(float const * const in, const int len)
+  {
+    float out;
+    normSq(in, len, out);
+    return out;
+  }
+
+  // Euclidean norm squared of complex-valued buffer
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void normSq(complex<float> const * const in, const int len,
+      float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: the sum of |in|^2 is the sum of the squares of all 2*len floats,
+    // so the buffer is processed as floats
+    float const * const fin = reinterpret_cast<float const *>(in);
+    const int n = len<<1; // number of floats
+    // note: with a single accumulator every FMA waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two FMA units (4 of them take the remaining
+    // registers)
+    __m512 sum0 = _mm512_setzero_ps();
+    __m512 sum1 = sum0;
+    __m512 sum2 = sum0;
+    __m512 sum3 = sum0;
+    __m512 ld;
+    int i = 0;
+    if(n > 127)
+    {
+      __m512 sum4 = sum0;
+      __m512 sum5 = sum0;
+      __m512 sum6 = sum0;
+      __m512 sum7 = sum0;
+      for(; i<n-127; i+=128) // process 8 registers (64 complex elements)
+      {
+        ld = _mm512_loadu_ps(&fin[i]);
+        sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+        ld = _mm512_loadu_ps(&fin[i+16]);
+        sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+        ld = _mm512_loadu_ps(&fin[i+32]);
+        sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+        ld = _mm512_loadu_ps(&fin[i+48]);
+        sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+        ld = _mm512_loadu_ps(&fin[i+64]);
+        sum4 = _mm512_fmadd_ps(ld, ld, sum4);
+        ld = _mm512_loadu_ps(&fin[i+80]);
+        sum5 = _mm512_fmadd_ps(ld, ld, sum5);
+        ld = _mm512_loadu_ps(&fin[i+96]);
+        sum6 = _mm512_fmadd_ps(ld, ld, sum6);
+        ld = _mm512_loadu_ps(&fin[i+112]);
+        sum7 = _mm512_fmadd_ps(ld, ld, sum7);
+      }
+      sum0 = _mm512_add_ps(sum0, sum4);
+      sum1 = _mm512_add_ps(sum1, sum5);
+      sum2 = _mm512_add_ps(sum2, sum6);
+      sum3 = _mm512_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(n&64) // 4 registers (32 complex elements)
+    {
+      ld = _mm512_loadu_ps(&fin[i]);
+      sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+      ld = _mm512_loadu_ps(&fin[i+16]);
+      sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+      ld = _mm512_loadu_ps(&fin[i+32]);
+      sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+      ld = _mm512_loadu_ps(&fin[i+48]);
+      sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+      i += 64;
+    }
+    if(n&32) // 2 registers (16 complex elements)
+    {
+      ld = _mm512_loadu_ps(&fin[i]);
+      sum0 = _mm512_fmadd_ps(ld, ld, sum0);
+      ld = _mm512_loadu_ps(&fin[i+16]);
+      sum1 = _mm512_fmadd_ps(ld, ld, sum1);
+      i += 32;
+    }
+    if(n&16) // 1 register (8 complex elements)
+    {
+      ld = _mm512_loadu_ps(&fin[i]);
+      sum2 = _mm512_fmadd_ps(ld, ld, sum2);
+      i += 16;
+    }
+    // handle remaining elements in partial register (note n&15 == n%16)
+    const int rem = n&15;
+    if(rem)
+    {
+      ld = _mm512_maskz_loadu_ps(mask16(rem), &fin[i]);
+      sum3 = _mm512_fmadd_ps(ld, ld, sum3);
+    }
+    sum0 = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
+    out = _mm512_reduce_add_ps(sum0);
+    return;
+  }
+  #endif // end AVX512 
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void normSq(complex<float> const * const in, const int len,
+      float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: the sum of |in|^2 is the sum of the squares of all 2*len floats,
+    // so the buffer is processed as floats
+    float const * const fin = reinterpret_cast<float const *>(in);
+    const int n = len<<1; // number of floats
+    // note: with a single accumulator every FMA waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two FMA units (4 of them take the remaining
+    // registers)
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = sum0;
+    __m256 sum2 = sum0;
+    __m256 sum3 = sum0;
+    __m256 ld;
+    __m128 hs;  // horizontal sum to finish the sum
+    int i = 0;
+    if(n > 63)
+    {
+      __m256 sum4 = sum0;
+      __m256 sum5 = sum0;
+      __m256 sum6 = sum0;
+      __m256 sum7 = sum0;
+      for(; i<n-63; i+=64) // process 8 registers (32 complex elements)
+      {
+        ld = _mm256_loadu_ps(&fin[i]);
+        sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+        ld = _mm256_loadu_ps(&fin[i+8]);
+        sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+        ld = _mm256_loadu_ps(&fin[i+16]);
+        sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+        ld = _mm256_loadu_ps(&fin[i+24]);
+        sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+        ld = _mm256_loadu_ps(&fin[i+32]);
+        sum4 = _mm256_fmadd_ps(ld, ld, sum4);
+        ld = _mm256_loadu_ps(&fin[i+40]);
+        sum5 = _mm256_fmadd_ps(ld, ld, sum5);
+        ld = _mm256_loadu_ps(&fin[i+48]);
+        sum6 = _mm256_fmadd_ps(ld, ld, sum6);
+        ld = _mm256_loadu_ps(&fin[i+56]);
+        sum7 = _mm256_fmadd_ps(ld, ld, sum7);
+      }
+      sum0 = _mm256_add_ps(sum0, sum4);
+      sum1 = _mm256_add_ps(sum1, sum5);
+      sum2 = _mm256_add_ps(sum2, sum6);
+      sum3 = _mm256_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(n&32) // 4 registers (16 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+      ld = _mm256_loadu_ps(&fin[i+8]);
+      sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+      ld = _mm256_loadu_ps(&fin[i+16]);
+      sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+      ld = _mm256_loadu_ps(&fin[i+24]);
+      sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+      i += 32;
+    }
+    if(n&16) // 2 registers (8 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum0 = _mm256_fmadd_ps(ld, ld, sum0);
+      ld = _mm256_loadu_ps(&fin[i+8]);
+      sum1 = _mm256_fmadd_ps(ld, ld, sum1);
+      i += 16;
+    }
+    if(n&8) // 1 register (4 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum2 = _mm256_fmadd_ps(ld, ld, sum2);
+      i += 8;
+    }
+    // handle remaining elements in partial register (note n&7 == n%8)
+    const int rem = n&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&fin[i], msk);
+      sum3 = _mm256_fmadd_ps(ld, ld, sum3);
+    }
+    sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    // horizontal sum
+    hs = _mm256_extractf128_ps(sum0, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum0), hs); // [0+4, 1+5, 2+6, 3+7]
+    hs = _mm_add_ps(hs, _mm_movehl_ps(hs, hs)); // [0+4+2+6, 1+5+3+7, ...]
+    hs = _mm_add_ss(hs, _mm_movehdup_ps(hs));   // [0+1+2+3+4+5+6+7, ...]
+    out = _mm_cvtss_f32(hs); // extract the first element in the register
+    return;
+  }
+  #endif // end AVX2 
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void normSq(complex<float> const * const in, const int len,
+      float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    // note: the sum of |in|^2 is the sum of the squares of all 2*len floats,
+    // so the buffer is processed as floats
+    float const * const fin = reinterpret_cast<float const *>(in);
+    const int n = len<<1; // number of floats
+    // note: with a single accumulator every add waits on the previous one,
+    // instead use 8 independent accumulators, enough to keep the pipeline
+    // full on CPUs with two add units (4 of them take the remaining
+    // registers)
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = sum0;
+    __m256 sum2 = sum0;
+    __m256 sum3 = sum0;
+    __m256 ld;
+    __m128 hs;  // horizontal sum to finish the sum
+    int i = 0;
+    if(n > 63)
+    {
+      __m256 sum4 = sum0;
+      __m256 sum5 = sum0;
+      __m256 sum6 = sum0;
+      __m256 sum7 = sum0;
+      for(; i<n-63; i+=64) // process 8 registers (32 complex elements)
+      {
+        ld = _mm256_loadu_ps(&fin[i]);
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+8]);
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+16]);
+        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+24]);
+        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+32]);
+        sum4 = _mm256_add_ps(sum4, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+40]);
+        sum5 = _mm256_add_ps(sum5, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+48]);
+        sum6 = _mm256_add_ps(sum6, _mm256_mul_ps(ld, ld));
+        ld = _mm256_loadu_ps(&fin[i+56]);
+        sum7 = _mm256_add_ps(sum7, _mm256_mul_ps(ld, ld));
+      }
+      sum0 = _mm256_add_ps(sum0, sum4);
+      sum1 = _mm256_add_ps(sum1, sum5);
+      sum2 = _mm256_add_ps(sum2, sum6);
+      sum3 = _mm256_add_ps(sum3, sum7);
+    }
+    // 0-7 full registers and up to 1 partial register remain, each one goes
+    // to its own accumulator
+    if(n&32) // 4 registers (16 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&fin[i+8]);
+      sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&fin[i+16]);
+      sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&fin[i+24]);
+      sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+      i += 32;
+    }
+    if(n&16) // 2 registers (8 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(ld, ld));
+      ld = _mm256_loadu_ps(&fin[i+8]);
+      sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(ld, ld));
+      i += 16;
+    }
+    if(n&8) // 1 register (4 complex elements)
+    {
+      ld = _mm256_loadu_ps(&fin[i]);
+      sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(ld, ld));
+      i += 8;
+    }
+    // handle remaining elements in partial register (note n&7 == n%8)
+    const int rem = n&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld = _mm256_maskload_ps(&fin[i], msk);
+      sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(ld, ld));
+    }
+    sum0 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    // horizontal sum
+    hs = _mm256_extractf128_ps(sum0, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum0), hs); // [0+4, 1+5, 2+6, 3+7]
+    hs = _mm_add_ps(hs, _mm_movehl_ps(hs, hs)); // [0+4+2+6, 1+5+3+7, ...]
+    hs = _mm_add_ss(hs, _mm_movehdup_ps(hs));   // [0+1+2+3+4+5+6+7, ...]
+    out = _mm_cvtss_f32(hs); // extract the first element in the register
+    return;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void normSq(complex<float> const * const in, const int len,
+      float &out)
+  {
+    out = 0.0f;
+    for(int i=0; i<len; ++i)
+    {
+      out += in[i].real()*in[i].real()+in[i].imag()*in[i].imag();
+    }
+    return;
+  }
+  inline float normSq(complex<float> const * const in, const int len)
+  {
+    float out;
+    normSq(in, len, out);
+    return out;
+  }
+
 
   //===================================//
   // Summation Function Implementation //
