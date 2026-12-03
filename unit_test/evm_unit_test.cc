@@ -680,6 +680,112 @@ static void checkDot(const char* name, const TA* const aBuf,
 }
 
 //==============================================================================
+// Magnitude squared dot-product test driver (dotpMagSq, dotpcMagSq)
+//
+//   runEvm(a, b, len, res)  as for checkDot(), with a float result
+//   conjB                   true for dotpcMagSq, whose baseline uses
+//                           conj(b[k])
+//
+// The baseline is |S|^2, S the double precision sum of a[k]*b[k].  As in
+// checkDot(), each part of the float sum is within e = (2*len+1)*2^-24 times
+// the sum of the magnitudes of its terms (eRe and eIm), so its square is
+// within eRe*(2*|Sr| + eRe) of Sr^2 (likewise for Si), and squaring the parts
+// and adding them adds at most 2 roundings of the result.  The bound follows
+// |S| rather than the sum of the magnitudes, so a missing or extra term shows
+// up wherever S doesn't cancel.  The inputs are copied into NaN-filled
+// buffers as for checkDot(), so a read past the end shows up as a NaN result.
+// Negative and zero lengths must give exactly 0.
+//==============================================================================
+template<class FEVM>
+static void checkDotMagSq(const char* name, const complex<float>* const aBuf,
+                          const complex<float>* const bBuf, FEVM runEvm,
+                          const bool conjB)
+{
+  ++gTests;
+  const double u = std::ldexp(1.0, -24);
+  std::vector<complex<float> > a(MAXLEN + GUARD);
+  std::vector<complex<float> > b(MAXLEN + GUARD);
+
+  long   compared = 0;
+  int    nbad = 0, nshown = 0, nstray = 0;
+  double worst = 0.0; // largest error as a fraction of its bound
+
+  for(size_t li=0; li<gLengths.size(); ++li)
+  {
+    const int len   = gLengths[li];
+    const int valid = (len > 0) ? len : 0;
+
+    for(int k=0; k<MAXLEN+GUARD; ++k)
+    {
+      a[k] = sentinel<complex<float> >();
+      b[k] = sentinel<complex<float> >();
+    }
+    for(int k=0; k<valid; ++k) { a[k] = aBuf[k]; b[k+1] = bBuf[k]; }
+    float res[2] = {sentinel<float>(), sentinel<float>()};
+    runEvm(a.data(), b.data()+1, len, res);
+    const double got = res[0];
+
+    // baseline, and the magnitude sums that scale each part's error
+    cdbl   sum   = 0.0;
+    double absRe = 0.0, absIm = 0.0;
+    for(int k=0; k<valid; ++k)
+    {
+      const cdbl x = toCdbl(aBuf[k]);
+      const cdbl y = conjB ? std::conj(toCdbl(bBuf[k])) : toCdbl(bBuf[k]);
+      sum   += x*y;
+      absRe += std::fabs(x.real()*y.real()) + std::fabs(x.imag()*y.imag());
+      absIm += std::fabs(x.real()*y.imag()) + std::fabs(x.imag()*y.real());
+    }
+    const double want = std::norm(sum);
+    const double e    = (2*valid + 1)*u;
+    const double eRe  = e*absRe, eIm = e*absIm;
+    const double sRe  = std::fabs(sum.real()), sIm = std::fabs(sum.imag());
+    const double hiRe = sRe + eRe, hiIm = sIm + eIm; // largest float parts
+    const double bound = eRe*(2.0*sRe + eRe) + eIm*(2.0*sIm + eIm) +
+                         2.0*u*(1.0 + u)*(hiRe*hiRe + hiIm*hiIm);
+    const double diff = std::fabs(got - want);
+    ++compared;
+
+    // --- writes past the single result ---
+    if(!isSentinel(res[1]))
+    {
+      ++nstray;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      len=%-5d WROTE PAST THE RESULT evm=%.9g\n", len, res[1]);
+      }
+    }
+
+    // --- value (NaN fails both tests) ---
+    if((valid > 0) ? (diff <= bound) : (got == 0.0))
+    {
+      if(valid > 0 && diff/bound > worst) worst = diff/bound;
+      continue;
+    }
+    ++nbad;
+    if(nshown < MAX_REPORT)
+    {
+      ++nshown;
+      printf("      len=%-5d evm=%.9g baseline=%.9g diff=%.6g (bound %.3g)\n",
+             len, got, want, diff, bound);
+    }
+  }
+
+  const bool pass = (nbad == 0 && nstray == 0);
+  if(!pass) ++gFailed;
+
+  printf("  %-34s %s  [%ld values, worst %.3f of bound", name,
+         pass ? "PASS" : "FAIL", compared, worst);
+  if(nbad)   printf(", %d wrong", nbad);
+  if(nstray) printf(", %d past end", nstray);
+  printf("]\n");
+  if(nbad + nstray > nshown)
+    printf("      ... %d further problems not shown\n",
+           nbad + nstray - nshown);
+}
+
+//==============================================================================
 // Normalized dot-product test driver (dotpn, dotpnr, dotpcn, dotpcnr)
 //
 //   runEvm(a, b, len, res)  as for checkDot()
@@ -2784,26 +2890,26 @@ static void checkSum(const char* name, const TA* const aBuf,
 //                               the call, for the sums) or its complex ones
 //                               to cout
 //
-// kind says what the function computes from M = |in|: MS_SQ |in|^2, MS_MAG
-// M, MS_NORM in/M, MS_BIAS M + 0.5, MS_SUM 0.75*M + 0.25*out.  Zeros of all
-// four signs, ordinary values, values whose squared magnitude underflows,
-// is a denormal or overflows, infinities, NaN and denormal parts go through
-// every lane position, including the partial last register, at lengths 1 to
-// 40.  The expected results follow rules rather than arithmetic on
-// infinities: a NaN part gives NaN, an infinite part or an overflowing
-// |in|^2 gives M = INF, and |in|^2 = 0 gives M = 0 exactly.  A denormal
-// |in|^2 may give M = 0 (FTZ, and AVX/AVX2 rsqrt_ps without DAZ) or its
-// square root, to within the rounding of the denormal (about 2^-149 of
-// |in|^2).  The normalizations give 0 wherever |in|^2 is below FLT_MIN,
-// INF or NaN: each part becomes a zero of its own sign, or NaN where it is
-// NaN or INF.  NaN, infinities and those zeros must match exactly (bit tests,
-// since icpx's fast math may drop NaN checks); otherwise the error must be
-// within tol (for the normalizations, of 1).  Under DAZ, denormal parts act
-// as zeros of the same sign.  infMayBeNaN lets a magnitude of INF come out as
-// NaN instead: magr's AVX-512 version doesn't guard against an overflowing
-// |in|^2 (INF*rsqrt14(INF) = INF*0), which is kept for speed.
+// kind says what the function computes from M = |in|: MS_SQ |in|^2, MS_MAG M,
+// MS_NORM in/M, MS_BIAS M + 0.5, MS_SQBIAS |in|^2 + 0.5, MS_SUM 0.75*M +
+// 0.25*out.  Zeros of all four signs, ordinary values, values whose squared
+// magnitude underflows, is a denormal or overflows, infinities, NaN and
+// denormal parts go through every lane position, including the partial last
+// register, at lengths 1 to 40.  The expected results follow rules rather
+// than arithmetic on infinities: a NaN part gives NaN, an infinite part or an
+// overflowing |in|^2 gives M = INF, and |in|^2 = 0 gives M = 0 exactly.  A
+// denormal |in|^2 may give M = 0 (FTZ, and AVX/AVX2 rsqrt_ps without DAZ) or
+// its square root, to within the rounding of the denormal (about 2^-149 of
+// |in|^2).  The normalizations give 0 wherever |in|^2 is below FLT_MIN, INF
+// or NaN: each part becomes a zero of its own sign, or NaN where it is NaN or
+// INF.  NaN, infinities and those zeros must match exactly (bit tests, since
+// icpx's fast math may drop NaN checks); otherwise the error must be within
+// tol (for the normalizations, of 1).  Under DAZ, denormal parts act as zeros
+// of the same sign.  infMayBeNaN lets a magnitude of INF come out as NaN
+// instead: magr's AVX-512 version doesn't guard against an overflowing |in|^2
+// (INF*rsqrt14(INF) = INF*0), which is kept for speed.
 //==============================================================================
-enum MagSpecialKind { MS_SQ, MS_MAG, MS_NORM, MS_BIAS, MS_SUM };
+enum MagSpecialKind { MS_SQ, MS_MAG, MS_NORM, MS_BIAS, MS_SQBIAS, MS_SUM };
 
 // expected value of one real result: kind as in InvWant (0 = finite value,
 // 1 = NaN, 2 = INF, 3 = zero), tiny = a denormal |in|^2 that may also give 0
@@ -2817,6 +2923,7 @@ static void checkMagSpecial(const char* name, const double tol,
   ++gTests;
   const bool daz = (_mm_getcsr() & _MM_DENORMALS_ZERO_MASK) ==
                    _MM_DENORMALS_ZERO_ON;
+  const bool sq = (kind == MS_SQ || kind == MS_SQBIAS); // |in|^2, not |in|
   const float inf = std::numeric_limits<float>::infinity();
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float fmin = std::numeric_limits<float>::min();
@@ -2861,7 +2968,7 @@ static void checkMagSpecial(const char* name, const double tol,
       else if(static_cast<float>(m) == 0.0f) w.kind = 3;
       else
       {
-        w.val = (kind == MS_SQ) ? m : std::sqrt(m);
+        w.val = sq ? m : std::sqrt(m);
         w.tiny = m < fmin;
       }
       const bool zeroScale = (w.kind != 0) || w.tiny;
@@ -2889,7 +2996,7 @@ static void checkMagSpecial(const char* name, const double tol,
       {
         // the bias and the sum on top of M
         double add = 0.0, mul = 1.0;
-        if(kind == MS_BIAS) add = 0.5;
+        if(kind == MS_BIAS || kind == MS_SQBIAS) add = 0.5;
         if(kind == MS_SUM) { mul = 0.75; add = 0.25; }
         const float g = got[0];
         if(w.kind == 1) ok[0] = bitsNan(g);
@@ -2900,7 +3007,7 @@ static void checkMagSpecial(const char* name, const double tol,
           const double want = mul*w.val + add;
           // a denormal |in|^2 carries only absolute precision (about 2^-149
           // after its rounding), which its square root scales by 1/(2*M)
-          const double extra = (w.tiny && kind != MS_SQ) ?
+          const double extra = (w.tiny && !sq) ?
               mul*3.0e-45/(2.0*w.val) : 0.0;
           if(w.kind == 3 && add == 0.0) ok[0] = bitsZero(g) && !bitsNeg(g);
           else if(w.tiny && add == 0.0 && bitsZero(g) && !bitsNeg(g))
@@ -4297,6 +4404,16 @@ int main(int argc, char** argv)
     [](const float* a, const complex<float>* b, int n, complex<float>* r)
       { r[0] = EVM::dotpcRev(a, b, n); }, true, true);
 
+  //--- dotpMagSq / dotpcMagSq : |sum of in1 * in2|^2 -------------------------
+  printf("\ndotpMagSq / dotpcMagSq  (magnitude squared of the dot-product)\n");
+  checkDotMagSq("dotpMagSq(complex,complex)", Ac, Bc,
+    [](const complex<float>* a, const complex<float>* b, int n, float* r)
+      { EVM::dotpMagSq(a, b, n, r[0]); }, false);
+
+  checkDotMagSq("dotpcMagSq(complex,complex)", Ac, Bc,
+    [](const complex<float>* a, const complex<float>* b, int n, float* r)
+      { EVM::dotpcMagSq(a, b, n, r[0]); }, true);
+
   //--- dotpn / dotpnr / dotpcn / dotpcnr : sum of p/|p|, p = in1*in2 -------
   // (in2 conjugated for dotpcn/dotpcnr).  Each also runs with zeros in every
   // third element of in1 (gZc), whose products must add nothing
@@ -4520,6 +4637,16 @@ int main(int argc, char** argv)
     [](int k){ return cdbl(std::abs(toCdbl(gZc[k])) + gSf); },
     [](int k){ return std::abs(toCdbl(gZc[k])) + std::fabs(gSf); });
 
+  //--- magSqBias : out = |in|^2 + bias ---------------------------------------
+  // the error is measured against |in|^2 + |bias|, as for magBias
+  printf("\nmagSqBias\n");
+  check<complex<float>, float, float>("magSqBias(complex)", TOL_EXACT, Zc,
+    nullF,
+    [](const complex<float>* a, const float*, int n, float* o)
+      { EVM::magSqBias(a, n, o, gSf); },
+    [](int k){ return cdbl(std::norm(toCdbl(gZc[k])) + gSf); },
+    [](int k){ return std::norm(toCdbl(gZc[k])) + std::fabs(gSf); });
+
   //--- magSqMult / magSqMults : out = |in1|^2 * in2 (* scale) ----------------
   printf("\nmagSqMult / magSqMults\n");
   check<complex<float>, float, float>("magSqMult(complex,float)", TOL_EXACT,
@@ -4687,6 +4814,9 @@ int main(int argc, char** argv)
     checkMagSpecial("magrBias(complex) special", TOL_RCP, MS_BIAS,
       [](const complex<float>* a, int n, float* o, complex<float>* c)
         { (void)o; (void)c; EVM::magrBias(a, n, o, 0.5f); });
+    checkMagSpecial("magSqBias(complex) special", TOL_EXACT, MS_SQBIAS,
+      [](const complex<float>* a, int n, float* o, complex<float>* c)
+        { (void)o; (void)c; EVM::magSqBias(a, n, o, 0.5f); });
     checkMagSpecial("magSum(complex) special", TOL_EXACT, MS_SUM,
       [](const complex<float>* a, int n, float* o, complex<float>* c)
         { (void)o; (void)c; EVM::magSum(a, n, o, 0.75f, 0.25f); });
@@ -5466,6 +5596,32 @@ int main(int argc, char** argv)
     printf("  %-34s %s  [rounds up, float unit %zu, complex unit %zu, "
            "int unit %zu]\n", "getSize<T>", ok ? "PASS" : "FAIL", fPer, cPer,
            iPer);
+  }
+  {
+    // with maxReg the unit is 64 bytes, the widest register, whatever the
+    // CPU or DISABLE_* macros, and each result is the next multiple of its
+    // unit, as it is without maxReg
+    ++gTests;
+    bool ok = true;
+    const size_t fUnit = 64/sizeof(float);
+    const size_t cUnit = 64/sizeof(complex<float>);
+    const size_t iUnit = 64/sizeof(int);
+    const size_t fPer = EVM::getSize<float>(1);
+    const size_t cPer = EVM::getSize<complex<float> >(1);
+    auto up = [](size_t want, size_t unit){ return (want+unit-1)/unit*unit; };
+    for(size_t want=0; want<=257; ++want)
+    {
+      if(EVM::getSize<float>(want, true) != up(want, fUnit)) ok = false;
+      if(EVM::getSize<complex<float> >(want, true) != up(want, cUnit))
+        ok = false;
+      if(EVM::getSize<int>(want, true) != up(want, iUnit)) ok = false;
+      if(EVM::getSize<float>(want) != up(want, fPer)) ok = false;
+      if(EVM::getSize<complex<float> >(want) != up(want, cPer)) ok = false;
+    }
+    if(fUnit%fPer || cUnit%cPer) ok = false;
+    if(!ok) ++gFailed;
+    printf("  %-34s %s  [float unit %zu, complex unit %zu, int unit %zu]\n",
+           "getSize<T> maxReg", ok ? "PASS" : "FAIL", fUnit, cUnit, iUnit);
   }
 
   //--- summary --------------------------------------------------------------
