@@ -18,7 +18,7 @@ g++ -std=c++17 -march=native -O3 -I../include/ -o evm_unit_test evm_unit_test.cc
 ./evm_unit_test 12345      # run with another seed
 ```
 
-Exit status is 0 only if every check passes. There is no per-test filter: the binary always runs the full suite (302 checks, 293 with icpx `-DDISABLE_SIMD`, under a second).
+Exit status is 0 only if every check passes. There is no per-test filter: the binary always runs the full suite (304 checks, 295 with icpx `-DDISABLE_SIMD`, under a second).
 
 The SIMD branches are independent implementations, so test each one by forcing dispatch down with macros:
 

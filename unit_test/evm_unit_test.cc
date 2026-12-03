@@ -4226,6 +4226,15 @@ int main(int argc, char** argv)
     [](const float* a, const complex<float>* b, int n, complex<float>* r)
       { r[0] = EVM::dotp(a, b, n); });
 
+  // the wrappers with the complex input first, on the same buffers
+  checkDot("dotp(complex,float)", Af, Bc,
+    [](const float* a, const complex<float>* b, int n, complex<float>* r)
+      { EVM::dotp(b, a, n, r[0]); });
+
+  checkDot("dotp(complex,float) by value", Af, Bc,
+    [](const float* a, const complex<float>* b, int n, complex<float>* r)
+      { r[0] = EVM::dotp(b, a, n); });
+
   //--- dotpc : sum of in1 * conj(in2) ---------------------------------------
   printf("\ndotpc  (second input conjugated)\n");
   checkDot("dotpc(complex,complex)", Ac, Bc,
@@ -5444,16 +5453,19 @@ int main(int argc, char** argv)
     bool ok = true;
     const size_t fPer = EVM::getSize<float>(1);
     const size_t cPer = EVM::getSize<complex<float> >(1);
+    const size_t iPer = EVM::getSize<int>(1);
     // getSize must round up, never down, and never shrink a request
     for(size_t want=0; want<=257; ++want)
     {
       if(EVM::getSize<float>(want) < want)          ok = false;
       if(EVM::getSize<complex<float> >(want) < want) ok = false;
+      if(EVM::getSize<int>(want) < want)            ok = false;
     }
-    if(fPer == 0 || cPer == 0) ok = false;
+    if(fPer == 0 || cPer == 0 || iPer != fPer) ok = false;
     if(!ok) ++gFailed;
-    printf("  %-34s %s  [rounds up, float unit %zu, complex unit %zu]\n",
-           "getSize<T>", ok ? "PASS" : "FAIL", fPer, cPer);
+    printf("  %-34s %s  [rounds up, float unit %zu, complex unit %zu, "
+           "int unit %zu]\n", "getSize<T>", ok ? "PASS" : "FAIL", fPer, cPer,
+           iPer);
   }
 
   //--- summary --------------------------------------------------------------
