@@ -1496,8 +1496,11 @@ namespace EVM
       const int len, float &out);
   inline void dotp(complex<float> const * const in1,
       complex<float> const * const in2, const int len, complex<float> &out);
-  inline void dotp(float const * const in1,
-      complex<float> const * const in2, const int len, complex<float> &out);
+  inline void dotp(float const * const in1, complex<float> const * const in2,
+      const int len, complex<float> &out);
+  // Convenience wrapper that swaps order of real and complex inputs
+  inline void dotp(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> &out);
   // Wrappers for dotp functions that return by value, these may be slightly
   // slower than the reference versions due to the extra copy
   inline float dotp(float const * const in1, float const * const in2,
@@ -1506,6 +1509,10 @@ namespace EVM
       complex<float> const * const in2, const int len);
   inline complex<float> dotp(float const * const in1,
       complex<float> const * const in2, const int len);
+  // Convenience wrapper that swaps order of real and complex inputs
+  inline complex<float> dotp(complex<float> const * const in1,
+      float const * const in2, const int len);
+  
   
   // Point by point complex-conjugate dot-product of two input buffers, second
   // input conjugated, if len <= 0, out will be set to 0
@@ -2467,9 +2474,10 @@ namespace EVM
   {
     static_assert(
         std::is_same<T, float>::value ||
-        std::is_same<T, complex<float> >::value,
-        "[EVM::getSize] Cannot use evm.h with types other than float or "
-        "complex<float>");
+        std::is_same<T, complex<float> >::value ||
+        std::is_same<T, int>::value,
+        "[EVM::getSize] Cannot use evm.h with types other than float, "
+        "complex<float>, or int");
     if (MAX_SIMD_REG == 0) return desired; // all SIMD disabled
     int regSize; // zmm, ymm, or xmm register size in bytes
     if (__builtin_cpu_supports("avx512f"))
@@ -19306,6 +19314,17 @@ namespace EVM
     complex<float> out;
     dotp(in1, in2, len, out);
     return out;
+  }
+  // Convenience wrappers that swap order of real and complex inputs
+  inline void dotp(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> &out)
+  {
+    dotp(in2, in1, len, out);
+  }
+  inline complex<float> dotp(complex<float> const * const in1,
+      float const * const in2, const int len)
+  {
+    return dotp(in2, in1, len);
   }
 
   // complex*complex conjugate dot-product
