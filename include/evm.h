@@ -2357,6 +2357,20 @@ namespace EVM
   //    EVM::fs2shift = initialization value for next call to this method
   inline int fs2Shift(complex<float> const * const in, const int len,
       complex<float> * const out, const int init);
+  // Alternate implementation that uses init as a scale factor in addition to
+  // using it to change the sign of the first element, i.e. can be set to 1.0
+  // to set the phase shift of the first sample to 0 cycles or -1.0 to set the
+  // phase shift to .5 cycles.
+  //    in = input buffer to apply frequency shift to
+  //    len = number of elements to process
+  //    out = output buffer of shifted data
+  //    init = multiplier for data, if set to a positive value, start phase
+  //        shift on 0 cycles, if set to a negative value, start the phase
+  //        shift on .5 cycles, alternating input samples will be multiplied
+  //        by +- init
+  //    EVM::fs2shift = initialization value for next call to this method
+  inline float fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, float init);
 
   // Run an automatic gain control over an input buffer, adaptively adjusting
   // its magnitude squared to keep it as close to the specified constant value
@@ -37958,6 +37972,77 @@ namespace EVM
     // force init to be 0 or 1 then xor with 1 if length was odd to flip it for
     // next call, or 0 if length was even to keep it the same
     return (init!=0)^(len%2);
+  }
+
+  // Alternate fs2shift with scaling
+  #if !defined(DISABLE_AVX512) // AVX512 fs2Shift with scale
+  __attribute__((__target__("avx512f")))
+  inline float fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, float init)
+  {
+    if(len<=0) return init; // no elements: the multiplier is unchanged
+    // the multipliers, init for the even elements and -init for the odd ones
+    // (a register holds an even number of elements, so every register starts
+    // with init)
+    const __m512 sc = _mm512_mask_mov_ps(_mm512_set1_ps(init), 0xcccc,
+        _mm512_set1_ps(-init));
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements per register
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm512_mul_ps(
+          _mm512_loadu_ps(reinterpret_cast<float const *>(&in[i])), sc));
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk,
+          _mm512_mul_ps(_mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in[i])), sc));
+    }
+    return (len&1) ? -init : init;
+  }
+  #endif // end AVX512 fs2Shift with scale
+  #if !defined(DISABLE_AVX) // AVX fs2Shift with scale
+  __attribute__((__target__("avx")))
+  inline float fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, float init)
+  {
+    if(len<=0) return init; // no elements: the multiplier is unchanged
+    // as in the AVX512 version, with 4 complex elements per register (AVX2
+    // would add nothing)
+    const __m256 sc = _mm256_blend_ps(_mm256_set1_ps(init),
+        _mm256_set1_ps(-init), 0xcc);
+    int i = 0;
+    for(; i<len-3; i+=4) // process 4 complex elements per register
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), _mm256_mul_ps(
+          _mm256_loadu_ps(reinterpret_cast<float const *>(&in[i])), sc));
+    // handle remaining elements (note len&3 == len%4)
+    const int rem = len&3;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem<<1]));
+      _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk,
+          _mm256_mul_ps(_mm256_maskload_ps(
+          reinterpret_cast<float const *>(&in[i]), msk), sc));
+    }
+    return (len&1) ? -init : init;
+  }
+  #endif // end AVX fs2Shift with scale
+  __attribute__((__target__("default"))) // default
+  inline float fs2Shift(complex<float> const * const in, const int len,
+      complex<float> * const out, float init)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      // scale every sample, negate every other (the parts are multiplied
+      // separately: icpx leaves complex*float as an undefined reference in
+      // a multiversioned function)
+      out[i].real(in[i].real()*init);
+      out[i].imag(in[i].imag()*init);
+      init = -init; // flip sign on the multiplier
+    }
+    return init;
   }
 
   // AGC of real-valued data, no gain output

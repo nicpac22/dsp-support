@@ -3121,6 +3121,86 @@ static void checkFs2Shift(const char* name)
 }
 
 //==============================================================================
+// Fs/2 frequency shift with a scale (the float overload of fs2Shift)
+//
+// Element k must be in[k] times init for k even and times -init for k odd,
+// bit for bit (in is gZc, whose zeros of every sign show a lost sign flip),
+// or NaN where that product is NaN.  The inits include zeros of both signs,
+// INF (0*INF is NaN) and NaN.  Every length runs with separate buffers and
+// in place, nothing may be written past out[len-1], and the result must be
+// the multiplier for the next element (bit test): init with its sign
+// flipped by an odd len, or init for len <= 0.
+//==============================================================================
+static void checkFs2ShiftScale(const char* name)
+{
+  ++gTests;
+  long compared = 0;
+  int nbad = 0, nshown = 0;
+  std::vector<complex<float> > out(MAXLEN + GUARD);
+  const float* of = reinterpret_cast<const float*>(out.data());
+  const float* in = reinterpret_cast<const float*>(gZc.data());
+  const float inits[] = {1.0f, -1.0f, 0.7f, -3.25f, 0.0f, -0.0f,
+                         std::numeric_limits<float>::infinity(),
+                         std::numeric_limits<float>::quiet_NaN()};
+  for(const float init : inits)
+  for(int mode=0; mode<2; ++mode)
+  for(size_t li=0; li<gLengths.size(); ++li)
+  {
+    const int len = gLengths[li];
+    const int valid = (len > 0) ? len : 0;
+    const char* mname = mode ? " [in place]" : "";
+    for(int k=0; k<MAXLEN+GUARD; ++k) out[k] = sentinel<complex<float> >();
+    float ret;
+    if(mode == 0) ret = EVM::fs2Shift(gZc.data(), len, out.data(), init);
+    else
+    {
+      std::memcpy(out.data(), gZc.data(), valid*sizeof(complex<float>));
+      ret = EVM::fs2Shift(out.data(), len, out.data(), init);
+    }
+    for(int k=0; k<2*valid; ++k)
+    {
+      ++compared;
+      const float want = in[k]*(((k/2) & 1) ? -init : init);
+      if(bitsNan(want) ? bitsNan(of[k]) : floatBits(of[k]) == floatBits(want))
+        continue;
+      ++nbad;
+      if(nshown >= MAX_REPORT) continue;
+      ++nshown;
+      printf("      len=%-5d init=%-5g element %-5d %s evm=%.9g want=%.9g%s\n",
+             len, init, k/2, (k&1) ? "imag" : "real", of[k], want, mname);
+    }
+    for(int k=2*valid; k<2*(MAXLEN+GUARD); ++k)
+    {
+      if(isSentinel(of[k])) continue;
+      ++nbad;
+      if(nshown >= MAX_REPORT) continue;
+      ++nshown;
+      printf("      len=%-5d init=%-5g element %-5d WROTE PAST END%s\n", len,
+             init, k/2, mname);
+    }
+    const float wantRet = (valid & 1) ? -init : init;
+    if(floatBits(ret) != floatBits(wantRet))
+    {
+      ++nbad;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      len=%-5d init=%-5g returned %g, want %g%s\n", len, init,
+               ret, wantRet, mname);
+      }
+    }
+  }
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, exact", name, pass ? "PASS" : "FAIL",
+         compared);
+  if(nbad) printf(", %d wrong", nbad);
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+//==============================================================================
 // Exponential averagers (agc, meanStddev, meanStddevSum)
 //
 // The baselines run the recursions in double from the coefficient c and
@@ -5502,6 +5582,7 @@ int main(int argc, char** argv)
   printf("\nfs2Shift / agc / meanStddev / snrCnvrt\n");
   {
     checkFs2Shift("fs2Shift");
+    checkFs2ShiftScale("fs2Shift with scale");
     typedef complex<float> C;
     // icpx's fast math in the default versions of agc gives NaN for the
     // average after an infinite input or a square that overflows, where
