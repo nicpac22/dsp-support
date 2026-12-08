@@ -682,13 +682,15 @@ static void checkDot(const char* name, const TA* const aBuf,
 //==============================================================================
 // Magnitude squared dot-product test driver (dotpMagSq, dotpcMagSq)
 //
-//   runEvm(a, b, len, res)  as for checkDot(), with a float result
+//   runEvm(a, b, len, res)  as for checkDot(), with a float result; b is
+//                           complex or real
 //   conjB                   true for dotpcMagSq, whose baseline uses
 //                           conj(b[k])
 //
 // The baseline is |S|^2, S the double precision sum of a[k]*b[k].  As in
-// checkDot(), each part of the float sum is within e = (2*len+1)*2^-24 times
-// the sum of the magnitudes of its terms (eRe and eIm), so its square is
+// checkDot(), each part of the float sum is within e = (m+1)*2^-24 times the
+// sum of the magnitudes of its m terms (eRe and eIm; m = 2*len for a complex
+// b, len for a real one), so its square is
 // within eRe*(2*|Sr| + eRe) of Sr^2 (likewise for Si), and squaring the parts
 // and adding them adds at most 2 roundings of the result.  The bound follows
 // |S| rather than the sum of the magnitudes, so a missing or extra term shows
@@ -696,15 +698,17 @@ static void checkDot(const char* name, const TA* const aBuf,
 // buffers as for checkDot(), so a read past the end shows up as a NaN result.
 // Negative and zero lengths must give exactly 0.
 //==============================================================================
-template<class FEVM>
+template<class TB, class FEVM>
 static void checkDotMagSq(const char* name, const complex<float>* const aBuf,
-                          const complex<float>* const bBuf, FEVM runEvm,
+                          const TB* const bBuf, FEVM runEvm,
                           const bool conjB)
 {
   ++gTests;
   const double u = std::ldexp(1.0, -24);
+  // products per element per part
+  const int    terms = IsComplex<TB>::value ? 2 : 1;
   std::vector<complex<float> > a(MAXLEN + GUARD);
-  std::vector<complex<float> > b(MAXLEN + GUARD);
+  std::vector<TB> b(MAXLEN + GUARD);
 
   long   compared = 0;
   int    nbad = 0, nshown = 0, nstray = 0;
@@ -718,7 +722,7 @@ static void checkDotMagSq(const char* name, const complex<float>* const aBuf,
     for(int k=0; k<MAXLEN+GUARD; ++k)
     {
       a[k] = sentinel<complex<float> >();
-      b[k] = sentinel<complex<float> >();
+      b[k] = sentinel<TB>();
     }
     for(int k=0; k<valid; ++k) { a[k] = aBuf[k]; b[k+1] = bBuf[k]; }
     float res[2] = {sentinel<float>(), sentinel<float>()};
@@ -737,7 +741,7 @@ static void checkDotMagSq(const char* name, const complex<float>* const aBuf,
       absIm += std::fabs(x.real()*y.imag()) + std::fabs(x.imag()*y.real());
     }
     const double want = std::norm(sum);
-    const double e    = (2*valid + 1)*u;
+    const double e    = (terms*valid + 1)*u;
     const double eRe  = e*absRe, eIm = e*absIm;
     const double sRe  = std::fabs(sum.real()), sIm = std::fabs(sum.imag());
     const double hiRe = sRe + eRe, hiIm = sIm + eIm; // largest float parts
@@ -4500,6 +4504,14 @@ int main(int argc, char** argv)
     [](const float* a, const complex<float>* b, int n, complex<float>* r)
       { r[0] = EVM::dotpRev(a, b, n); }, false, true);
 
+  checkDot("dotpRev(complex,float)", Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, complex<float>* r)
+      { EVM::dotpRev(a, b, n, r[0]); }, false, true);
+
+  checkDot("dotpRev(complex,float) by value", Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, complex<float>* r)
+      { r[0] = EVM::dotpRev(a, b, n); }, false, true);
+
   //--- dotpcRev : sum of in1[k] * conj(in2[len-1-k]) ------------------------
   printf("\ndotpcRev  (second input conjugated and reversed)\n");
   checkDot("dotpcRev(complex,complex)", Ac, Bc,
@@ -4522,6 +4534,10 @@ int main(int argc, char** argv)
   printf("\ndotpMagSq / dotpcMagSq  (magnitude squared of the dot-product)\n");
   checkDotMagSq("dotpMagSq(complex,complex)", Ac, Bc,
     [](const complex<float>* a, const complex<float>* b, int n, float* r)
+      { EVM::dotpMagSq(a, b, n, r[0]); }, false);
+
+  checkDotMagSq("dotpMagSq(complex,float)", Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, float* r)
       { EVM::dotpMagSq(a, b, n, r[0]); }, false);
 
   checkDotMagSq("dotpcMagSq(complex,complex)", Ac, Bc,

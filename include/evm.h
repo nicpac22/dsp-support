@@ -1564,6 +1564,8 @@ namespace EVM
       complex<float> const * const in2, const int len, complex<float> &out);
   inline void dotpRev(float const * const in1,
       complex<float> const * const in2, const int len, complex<float> &out);
+  inline void dotpRev(complex<float> const * const in1,
+      float const * const in2, const int len, complex<float> &out);
   // Wrappers for dotpRev functions that return by value, these may be slightly
   // slower than the reference versions due to the extra copy
   inline float dotpRev(float const * const in1, float const * const in2,
@@ -1572,6 +1574,8 @@ namespace EVM
       complex<float> const * const in2, const int len);
   inline complex<float> dotpRev(float const * const in1,
       complex<float> const * const in2, const int len);
+  inline complex<float> dotpRev(complex<float> const * const in1,
+      float const * const in2, const int len);
   
   // Point by point complex-conjugate dot-product of two input buffers, second
   // input conjugated and reversed, if len <= 0, out will be set to 0
@@ -1644,6 +1648,8 @@ namespace EVM
   //    out = magnitude squared of dot-product of in1 and in2
   inline void dotpMagSq(complex<float> const * const in1,
       complex<float> const * const in2, const int len, float &out);
+  inline void dotpMagSq(complex<float> const * const in1,
+      float const * const in2, const int len, float &out);
 
   // Magnitude squared of the point by point complex-conjugate dot-product of
   // two input buffers, second input conjugated, if len <= 0, out will be set
@@ -21371,6 +21377,21 @@ namespace EVM
     return out;
   }
 
+  // Convenience wrappers that swap order of complex and real inputs, in1[i]
+  // pairs with in2[len-1-i] whichever input comes first, so the sum is the
+  // same as the real-complex dotpRev's (must be defined after every target
+  // version of it so the calls go through the runtime dispatcher)
+  inline void dotpRev(complex<float> const * const in1,
+      float const * const in2, const int len, complex<float> &out)
+  {
+    dotpRev(in2, in1, len, out);
+  }
+  inline complex<float> dotpRev(complex<float> const * const in1,
+      float const * const in2, const int len)
+  {
+    return dotpRev(in2, in1, len);
+  }
+
   // complex-complex conjugate dot-product with second input reversed
   #if !defined(DISABLE_AVX512) // AVX512 complex-complex dotpcRev
   __attribute__((__target__("avx512f")))
@@ -23703,6 +23724,310 @@ namespace EVM
     {
       re += in1[i].real()*in2[i].real()-in1[i].imag()*in2[i].imag();
       im += in1[i].real()*in2[i].imag()+in1[i].imag()*in2[i].real();
+    }
+    out = re*re+im*im;
+  }
+
+  // Magnitude squared of complex-real dot product
+  #if !defined(DISABLE_AVX512) // AVX512 complex-real dotpMagSq
+  __attribute__((__target__("avx512f")))
+  inline void dotpMagSq(complex<float> const * const in1,
+      float const * const in2, const int len, float &out)
+  {
+    // note: this is the real*complex dotp's kernel (inputs swapped), with the
+    // magnitude squared of the result in place of the result itself
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    __m512 ld1, ld2, ld3, sc;
+    __m512 sum1 = _mm512_set1_ps(0.0f);
+    __m512 sum2 = sum1;
+    // constants for duplicating real elements
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    // registers for horizontal reduction
+    __m256 hs2;
+    __m128 hs1;
+    int i = 0;
+    // note: with 2 accumulators every FMA waits on the previous one, so longer
+    // buffers use 4 to keep the FMA unit busy
+    if(len > 31)
+    {
+      __m512 sum3 = sum1;
+      __m512 sum4 = sum1;
+      for(; i<len-31; i+=32) // process 2 registers (32 real elements)
+      {
+        ld1 = _mm512_loadu_ps(&in2[i]);
+        ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+        sc = _mm512_permutexvar_ps(p1, ld1);
+        ld1 = _mm512_permutexvar_ps(p2, ld1);
+        sum1 = _mm512_fmadd_ps(ld2, sc, sum1);
+        sum2 = _mm512_fmadd_ps(ld3, ld1, sum2);
+        ld1 = _mm512_loadu_ps(&in2[i+16]);
+        ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+16]));
+        ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+24]));
+        sc = _mm512_permutexvar_ps(p1, ld1);
+        ld1 = _mm512_permutexvar_ps(p2, ld1);
+        sum3 = _mm512_fmadd_ps(ld2, sc, sum3);
+        sum4 = _mm512_fmadd_ps(ld3, ld1, sum4);
+      }
+      sum1 = _mm512_add_ps(sum1, sum3);
+      sum2 = _mm512_add_ps(sum2, sum4);
+    }
+    // at least 1 full register of reals (2 of complex) remain if bit 4 of len
+    // is set
+    if(len&16) // process 1 real/2 complex registers (16 real elements)
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      sum1 = _mm512_fmadd_ps(ld2, sc, sum1);
+      sum2 = _mm512_fmadd_ps(ld3, ld1, sum2);
+      i += 16;
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      sum1 = _mm512_fmadd_ps(ld2, sc, sum1);
+      sum2 = _mm512_fmadd_ps(ld3, ld1, sum2);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      sum1 = _mm512_fmadd_ps(ld2, sc, sum1);
+    }
+    // combine both sums and reduce horizontally
+    sum1 = _mm512_add_ps(sum1, sum2);
+    // add the upper half of sum1 to the lower half (cast through double to
+    // avoid requiring the AVX512DQ instruction _mm512_extractf32x8_ps)
+    hs2 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(sum1), 1));
+    hs2 = _mm256_add_ps(_mm512_castps512_ps256(sum1), hs2);
+    // add the upper half of hs2 to the lower half
+    hs1 = _mm256_extractf128_ps(hs2, 1); // extract upper half of register
+    hs1 = _mm_add_ps(_mm256_castps256_ps128(hs2), hs1);
+    // add the upper 2 FP to the lower 2 in hs1, [re, im, re, im]
+    hs1 = _mm_add_ps(hs1, _mm_permute_ps(hs1, 0x4e));
+    // |dot-product|^2 from the real and imaginary parts in the low 2 lanes
+    hs1 = _mm_mul_ps(hs1, hs1); // [re^2, im^2, ...]
+    out = _mm_cvtss_f32(_mm_add_ss(hs1, _mm_movehdup_ps(hs1)));
+    return;
+  }
+  #endif // end AVX512 complex-real dotpMagSq
+  #if !defined(DISABLE_AVX2) // AVX2 complex-real dotpMagSq
+  __attribute__((__target__("avx2,fma")))
+  inline void dotpMagSq(complex<float> const * const in1,
+      float const * const in2, const int len, float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    __m256 ld1, ld2, ld3, sc;
+    __m256 sum1 = _mm256_set1_ps(0.0f);
+    __m256 sum2 = sum1;
+    // constants for duplicating real elements
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    // register for horizontal reduction
+    __m128 hs;
+    int i = 0;
+    // note: with 2 accumulators every FMA waits on the previous one, so longer
+    // buffers use 4 to keep the FMA units busy
+    if(len > 15)
+    {
+      __m256 sum3 = sum1;
+      __m256 sum4 = sum1;
+      for(; i<len-15; i+=16) // process 2 registers (16 real elements)
+      {
+        ld1 = _mm256_loadu_ps(&in2[i]);
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+        sum1 = _mm256_fmadd_ps(ld2, sc, sum1);
+        sum2 = _mm256_fmadd_ps(ld3, ld1, sum2);
+        ld1 = _mm256_loadu_ps(&in2[i+8]);
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+        ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+12]));
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+        sum3 = _mm256_fmadd_ps(ld2, sc, sum3);
+        sum4 = _mm256_fmadd_ps(ld3, ld1, sum4);
+      }
+      sum1 = _mm256_add_ps(sum1, sum3);
+      sum2 = _mm256_add_ps(sum2, sum4);
+    }
+    // at least 1 full register of reals (2 of complex) remain if bit 3 of len
+    // is set
+    if(len&8) // process 1 real/2 complex registers (8 real elements)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      sc = _mm256_permutevar8x32_ps(ld1, p1);
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+      sum1 = _mm256_fmadd_ps(ld2, sc, sum1);
+      sum2 = _mm256_fmadd_ps(ld3, ld1, sum2);
+      i += 8;
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+        sum1 = _mm256_fmadd_ps(ld2, sc, sum1);
+        sum2 = _mm256_fmadd_ps(ld3, ld1, sum2);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        sum1 = _mm256_fmadd_ps(ld2, sc, sum1);
+      }
+    }
+    // combine both sums and reduce horizontally
+    sum1 = _mm256_add_ps(sum1, sum2);
+    // add the upper half and lower half of sum1 and combine into hs
+    hs = _mm256_extractf128_ps(sum1, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum1), hs); // add to lower half
+    // add the upper 2 FP to the lower 2 in hs, [re, im, re, im]
+    hs = _mm_add_ps(hs, _mm_permute_ps(hs, 0x4e));
+    // |dot-product|^2 from the real and imaginary parts in the low 2 lanes
+    hs = _mm_mul_ps(hs, hs); // [re^2, im^2, ...]
+    out = _mm_cvtss_f32(_mm_add_ss(hs, _mm_movehdup_ps(hs)));
+    return;
+  }
+  #endif // end AVX2 complex-real dotpMagSq
+  #if !defined(DISABLE_AVX) // AVX complex-real dotpMagSq
+  __attribute__((__target__("avx")))
+  inline void dotpMagSq(complex<float> const * const in1,
+      float const * const in2, const int len, float &out)
+  {
+    if(len<=0)
+    {
+      out = 0.0f;
+      return;
+    }
+    __m256 ld1, ld2, ld3, sc1, sc2;
+    __m256 sum1 = _mm256_set1_ps(0.0f);
+    __m256 sum2 = sum1;
+    // in-lane index for duplicating real elements, used on 4 reals broadcast
+    // to both 128-bit lanes: [0,0,1,1] in the lower lane, [2,2,3,3] in upper
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    // register for horizontal reduction
+    __m128 hs;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      // the broadcasts are plain loads, which leaves 2 shuffles per register
+      // instead of 4
+      sc1 = _mm256_permutevar_ps(_mm256_broadcast_ps(
+          reinterpret_cast<__m128 const *>(&in2[i])), p1);  // [0,0,1,1,2,2,3,3]
+      sc2 = _mm256_permutevar_ps(_mm256_broadcast_ps(
+          reinterpret_cast<__m128 const *>(&in2[i+4])), p1);// [4,4,5,5,6,6,7,7]
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      ld2 = _mm256_mul_ps(ld2, sc1);
+      ld3 = _mm256_mul_ps(ld3, sc2);
+      sum1 = _mm256_add_ps(ld2, sum1);
+      sum2 = _mm256_add_ps(ld3, sum2);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+           reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+        sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+        sc2 = _mm256_permute2f128_ps(sc2, ld1, 0x31); // [4,4,5,5,6,6,7,7]
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        ld3 = _mm256_mul_ps(ld3, sc2);
+        sum1 = _mm256_add_ps(ld2, sum1);
+        sum2 = _mm256_add_ps(ld3, sum2);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+        sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        sum1 = _mm256_add_ps(ld2, sum1);
+      }
+    }
+    // combine both sums and reduce horizontally
+    sum1 = _mm256_add_ps(sum1, sum2);
+    // add the upper half and lower half of sum1 and combine into hs
+    hs = _mm256_extractf128_ps(sum1, 1); // extract upper half of register
+    hs = _mm_add_ps(_mm256_castps256_ps128(sum1), hs); // add to lower half
+    // add the upper 2 FP to the lower 2 in hs, [re, im, re, im]
+    hs = _mm_add_ps(hs, _mm_permute_ps(hs, 0x4e));
+    // |dot-product|^2 from the real and imaginary parts in the low 2 lanes
+    hs = _mm_mul_ps(hs, hs); // [re^2, im^2, ...]
+    out = _mm_cvtss_f32(_mm_add_ss(hs, _mm_movehdup_ps(hs)));
+    return;
+  }
+  #endif // end AVX complex-real dotpMagSq
+  __attribute__((__target__("default"))) // default
+  inline void dotpMagSq(complex<float> const * const in1,
+      float const * const in2, const int len, float &out)
+  {
+    // note: for len <= 0 the loop doesn't run and out is 0; a store to out
+    // before the loop keeps icpx from vectorizing it
+    float re = 0.0f;
+    float im = 0.0f;
+    for(int i=0; i<len; ++i)
+    {
+      re += in1[i].real()*in2[i];
+      im += in1[i].imag()*in2[i];
     }
     out = re*re+im*im;
   }
