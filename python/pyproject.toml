@@ -1,0 +1,29 @@
+# The dsp_support Python package: CMakeLists.txt builds the nanobind
+# extension modules from src/*_ext.cpp, and scikit-build-core packages them
+# with the pure-Python modules in src/dsp_support.  From the dsp-support
+# folder, with nanobind and scikit-build-core installed in the environment:
+#   pip install --no-build-isolation ./python       (-e for an editable install)
+# --no-build-isolation builds with the scikit-build-core and nanobind already
+# installed instead of downloading fresh copies into a temporary environment.
+
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=3.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "dsp-support"
+version = "0.1.0"
+description = "Python bindings for dsp-support's SIMD DSP functions"
+authors = [{name = "Nick Xenias"}]
+license = "LGPL-3.0-only"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+# Builds go to dsp-support/build/python, one folder per Python version and
+# platform (the wheel tag, e.g. cp311-cp311-linux_x86_64), so repeated
+# installs reuse the build and different Pythons don't collide
+build-dir = "../build/python/{wheel_tag}"
+cmake.build-type = "Release"
+wheel.packages = ["src/dsp_support"]

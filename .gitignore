@@ -1,1 +1,4 @@
 unit_test/evm_unit_test
+build/
+__pycache__/
+.pytest_cache/
