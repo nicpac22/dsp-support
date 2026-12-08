@@ -4013,6 +4013,18 @@ int main(int argc, char** argv)
       [](int k){ return toCdbl(gAc[k]) / toCdbl(gBf[k]); });
   }
 
+  // divr with eps: out = in1 / max(in2, eps)
+  check<float, float, float>("divr(float,float) eps", TOL_RCP, Af, Bf,
+    [](const float* a, const float* b, int n, float* o)
+      { EVM::divr(a, b, n, o, GEPS); },
+    [](int k){ return toCdbl(gAf[k]) / toCdbl(std::max(gBf[k], GEPS)); });
+
+  check<complex<float>, float, complex<float> >("divr(complex,float) eps",
+    TOL_RCP, Ac, Bf,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
+      { EVM::divr(a, b, n, o, GEPS); },
+    [](int k){ return toCdbl(gAc[k]) / toCdbl(std::max(gBf[k], GEPS)); });
+
   //--- divc1 family : out = conj(in1) / in2 ---------------------------------
   const DivVariant c1variants[] = {
     {"divc1",   TOL_EXACT, 0},
@@ -4341,6 +4353,28 @@ int main(int argc, char** argv)
         if(e) EVM::invnrs(a, n, s, o, GEPS);
         else  EVM::invnrs(a, n, s, o);
       });
+    // divr with every dividend equal to the scale computes what invrs does
+    checkInvSpecial("divr(float,float) special", TOL_RCP, true, false, true,
+      [](const float* a, int n, float* o, bool e, float s)
+      {
+        const std::vector<float> sc(n, s);
+        if(e) EVM::divr(sc.data(), a, n, o, GEPS);
+        else  EVM::divr(sc.data(), a, n, o);
+      });
+    // and with every dividend (scale, scale) divr(complex,float) gives it in
+    // both parts, checked in turn
+    for(int part=0; part<2; ++part)
+      checkInvSpecial(part ? "divr(complex,float) special im" :
+                      "divr(complex,float) special re", TOL_RCP, true, false,
+                      true,
+        [part](const float* a, int n, float* o, bool e, float s)
+        {
+          const std::vector<complex<float> > sc(n, complex<float>(s, s));
+          std::vector<complex<float> > r(n);
+          if(e) EVM::divr(sc.data(), a, n, r.data(), GEPS);
+          else  EVM::divr(sc.data(), a, n, r.data());
+          for(int i=0; i<n; ++i) o[i] = part ? r[i].imag() : r[i].real();
+        });
     if(sqrtSpecial)
     {
       checkInvSpecial("invSqrt(float) special", TOL_EXACT, false, true, false,

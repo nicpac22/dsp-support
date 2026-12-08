@@ -993,7 +993,18 @@ namespace EVM
       const int len, complex<float> * const out);
   inline void divr(complex<float> const * const in1, float const * const in2,
       const int len, complex<float> * const out);
-  
+  // Alternate versions for real divisors that compare (max) the divisor with
+  // a small epsilon to prevent divide by zero.
+  //    in1 = first input buffer for divide (dividend)
+  //    in2 = second input buffer for divide (divisor)
+  //    len = number of elements to divide
+  //    out = output buffer to recieve result of in1/max(in2, eps)
+  //    eps = a small value to compare with the divisor to avoid divide by zero
+  inline void divr(float const * const in1, float const * const in2,
+      const int len, float * const out, const float eps);
+  inline void divr(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> * const out, const float eps);
+
   // Point by point complex-conjugate divide of two input buffers, first
   // input conjugated.  The output buffer may be the same as one of the input
   // buffers.  This version uses a true divide.  Note that for complex
@@ -2527,9 +2538,10 @@ namespace EVM
     static_assert(
         std::is_same<T, float>::value ||
         std::is_same<T, complex<float> >::value ||
-        std::is_same<T, int>::value,
+        std::is_same<T, int>::value ||
+        std::is_same<T, char>::value,
         "[EVM::getSize] Cannot use evm.h with types other than float, "
-        "complex<float>, or int");
+        "complex<float>, int, or char");
     if (MAX_SIMD_REG == 0 && !maxReg) return desired; // all SIMD disabled
     int regSize; // zmm, ymm, or xmm register size in bytes
     if(maxReg)
@@ -10040,6 +10052,87 @@ namespace EVM
     for(int i=0; i<len; ++i) out[i] = in1[i]/in2[i];
   }
 
+  // real / real using reciprocal approximation and epsilon to prevent divide
+  // by zero
+  #if !defined(DISABLE_AVX512)
+  __attribute__((__target__("avx512f"))) // AVX512 real * recip(max(real,eps))
+  inline void divr(float const * const in1, float const * const in2,
+      const int len, float * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2;
+    // note: max_ps returns the second operand on a tie or NaN, so in2 goes
+    // second to match std::max(in2[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld2 = _mm512_loadu_ps(&in2[i]);
+      ld1 = _mm512_loadu_ps(&in1[i]);
+      ld2 = _mm512_max_ps(ep, ld2);
+      ld2 = _mm512_rcp14_ps(ld2);
+      ld1 = _mm512_mul_ps(ld1, ld2);
+      _mm512_storeu_ps(&out[i], ld1);
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      ld2 = _mm512_maskz_loadu_ps(mk, &in2[i]);
+      ld1 = _mm512_maskz_loadu_ps(mk, &in1[i]);
+      ld2 = _mm512_max_ps(ep, ld2);
+      ld2 = _mm512_maskz_rcp14_ps(mk, ld2);
+      ld1 = _mm512_mul_ps(ld1, ld2);
+      _mm512_mask_storeu_ps(&out[i], mk, ld1);
+    }
+    return;
+  }
+  #endif // AVX512 real * recip(max(real,eps))
+  #if !defined(DISABLE_AVX)
+  __attribute__((__target__("avx"))) // AVX real * recip(max(real,eps))
+  inline void divr(float const * const in1, float const * const in2,
+      const int len, float * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2;
+    // note: max_ps returns the second operand on a tie or NaN, so in2 goes
+    // second to match std::max(in2[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld2 = _mm256_loadu_ps(&in2[i]);
+      ld1 = _mm256_loadu_ps(&in1[i]);
+      ld2 = _mm256_max_ps(ep, ld2);
+      ld2 = _mm256_rcp_ps(ld2);
+      ld1 = _mm256_mul_ps(ld1, ld2);
+      _mm256_storeu_ps(&out[i], ld1);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld2 = _mm256_maskload_ps(&in2[i], msk);
+      ld1 = _mm256_maskload_ps(&in1[i], msk);
+      ld2 = _mm256_max_ps(ep, ld2);
+      ld2 = _mm256_rcp_ps(ld2);
+      ld1 = _mm256_mul_ps(ld1, ld2);
+      _mm256_maskstore_ps(&out[i], msk, ld1);
+    }
+    return;
+  }
+  #endif // AVX real * recip(max(real,eps))
+  // default real * recip(max(real,eps))
+  __attribute__((__target__("default")))
+  inline void divr(float const * const in1, float const * const in2,
+      const int len, float * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i) out[i] = in1[i]/std::max(in2[i], eps);
+  }
+
   // complex / complex using reciprocal approximation
   #if !defined(DISABLE_AVX512) // AVX512 complex * recip(complex)
   __attribute__((__target__("avx512f")))
@@ -10773,6 +10866,218 @@ namespace EVM
       const int len, complex<float> * const out)
   {
     for(int i=0; i<len; ++i) out[i] = in1[i]/in2[i];
+  }
+
+  // complex / real using reciprocal approximation and epsilon to prevent
+  // divide by zero
+  #if !defined(DISABLE_AVX512) // AVX512 complex * recip(max(real,eps))
+  __attribute__((__target__("avx512f")))
+  inline void divr(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, ld3, sc;
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    // note: max_ps returns the second operand on a tie or NaN, so in2 goes
+    // second to match std::max(in2[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 real elements per register
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      ld1 = _mm512_max_ps(ep, ld1);
+      ld1 = _mm512_rcp14_ps(ld1);
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld3);
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      ld1 = _mm512_max_ps(ep, ld1);
+      ld1 = _mm512_maskz_rcp14_ps(mask16(rem), ld1);
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      ld1 = _mm512_permutexvar_ps(p2, ld1);
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), mk,
+          ld3);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      ld1 = _mm512_max_ps(ep, ld1);
+      ld1 = _mm512_maskz_rcp14_ps(mask16(rem), ld1);
+      sc = _mm512_permutexvar_ps(p1, ld1);
+      ld2 = _mm512_mul_ps(ld2, sc);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
+    }
+    return;
+  }
+  #endif // end AVX512 complex * recip(max(real,eps))
+  #if !defined(DISABLE_AVX2) // AVX2 complex * recip(max(real,eps))
+  __attribute__((__target__("avx2")))
+  inline void divr(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc;
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    // note: max_ps returns the second operand on a tie or NaN, so in2 goes
+    // second to match std::max(in2[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      ld1 = _mm256_max_ps(ep, ld1);
+      ld1 = _mm256_rcp_ps(ld1);
+      sc = _mm256_permutevar8x32_ps(ld1, p1);
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      ld1 = _mm256_max_ps(ep, ld1);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        ld1 = _mm256_rcp_ps(ld1);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2);
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2,
+            ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        ld1 = _mm256_rcp_ps(ld1);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2,
+            ld2);
+      }
+    }
+    return;
+  }
+  #endif // AVX2 complex * recip(max(real,eps))
+  #if !defined(DISABLE_AVX) // AVX complex * recip(max(real,eps))
+  __attribute__((__target__("avx")))
+  inline void divr(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc1, sc2;
+    // note: max_ps returns the second operand on a tie or NaN, so in2 goes
+    // second to match std::max(in2[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 real elements per register
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      ld1 = _mm256_max_ps(ep, ld1);
+      ld1 = _mm256_rcp_ps(ld1);
+      sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+      sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+      sc2 = _mm256_permute2f128_ps(sc2, ld1, 0x31); // [4,4,5,5,6,6,7,7]
+      ld2 = _mm256_mul_ps(ld2, sc1);
+      ld3 = _mm256_mul_ps(ld3, sc2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      ld1 = _mm256_max_ps(ep, ld1);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+           reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        ld1 = _mm256_rcp_ps(ld1);
+        sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+        sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+        sc2 = _mm256_permute2f128_ps(sc2, ld1, 0x31); // [4,4,5,5,6,6,7,7]
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        ld3 = _mm256_mul_ps(ld3, sc2);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2,
+            ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(&in1[i]),
+            msk2);
+        ld1 = _mm256_rcp_ps(ld1);
+        sc2 = _mm256_unpacklo_ps(ld1, ld1); // [0,0,1,1,4,4,5,5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [2,2,3,3,6,6,7,7]
+        sc1 = _mm256_permute2f128_ps(sc2, ld1, 0x20); // [0,0,1,1,2,2,3,3]
+        ld2 = _mm256_mul_ps(ld2, sc1);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2,
+            ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX complex * recip(max(real,eps))
+  // default complex * recip(max(real,eps))
+  __attribute__((__target__("default")))
+  inline void divr(complex<float> const * const in1, float const * const in2,
+      const int len, complex<float> * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i) out[i] = in1[i]/std::max(in2[i], eps);
   }
 
   // complex conjugate / complex
