@@ -901,14 +901,21 @@ namespace EVM
   //    in3 = third input buffer, divisor
   //    len = number of elements to process
   //    out = output buffer to recieve result of in1*in2/in3
+  //    eps = small value to compare with in3 to prevent divide by 0
   inline void multDiv(complex<float> const * const in1,
       float const * const in2, float const * const in3, const int len,
       complex<float> * const out);
+  inline void multDiv(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps);
   // Alternate implementation using a fast reciprocal approximation and
   // multiply rather than a true divide
   inline void multDivr(complex<float> const * const in1,
       float const * const in2, float const * const in3, const int len,
       complex<float> * const out);
+  inline void multDivr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps);
   // Alternate implementation using a fast reciprocal approximation with 1
   // Newton-Raphson stage for refinement to achieve an answer comparable to
   // true division but with increased efficiency.  Note that due to the
@@ -920,6 +927,10 @@ namespace EVM
   inline void multDivnr(complex<float> const * const in1,
       float const * const in2, float const * const in3, const int len,
       complex<float> * const out);
+  inline void multDivnr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps);
+  
   
 
   //===============//
@@ -7432,6 +7443,237 @@ namespace EVM
     }
     return;
   }
+
+  // complex x real / real with epsilon compare and true divide
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void multDiv(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, ld3, sc;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      sc = _mm512_loadu_ps(&in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      // compute in2/max(in3,eps) with a single divide, then spread it to each
+      // complex
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_div_ps(ld1, sc); // in2/max(in3,eps)
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld3);
+    }
+    // handle remaining elements (note len&15 == len%16), the unused lanes of
+    // the divisor are masked out so they don't divide 0 by 0 when eps <= 0
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_maskz_div_ps(mask16(rem), ld1, sc);
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), mk, ld3);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_maskz_div_ps(mask16(rem), ld1, sc);
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
+    }
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2")))
+  inline void multDiv(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // compute in2/max(in3,eps) with a single divide, then spread it to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_div_ps(ld1, sc); // in2/max(in3,eps)
+      sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_div_ps(ld1, sc); // in2/max(in3,eps)
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void multDiv(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc, tmp;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // compute in2/max(in3,eps) with a single divide, then spread it to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_div_ps(ld1, sc); // in2/max(in3,eps)
+      sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+      tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+      ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+      sc = tmp;
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_div_ps(ld1, sc); // in2/max(in3,eps)
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+        sc = tmp;
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        sc = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void multDiv(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      const float sc = in2[i]/std::max(in3[i], eps);
+      out[i].real(in1[i].real()*sc);
+      out[i].imag(in1[i].imag()*sc);
+    }
+    return;
+  }
   
   // complex x real / real with reciprocal approx.
   #if !defined(DISABLE_AVX512) // AVX512 multDivr
@@ -7640,6 +7882,237 @@ namespace EVM
     for(int i=0; i<len; ++i)
     {
       const float sc = in2[i]/in3[i];
+      out[i].real(in1[i].real()*sc);
+      out[i].imag(in1[i].imag()*sc);
+    }
+    return;
+  }
+
+  // complex x real / real with epsilon compare and reciprocal approx.
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void multDivr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, ld3, sc;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      sc = _mm512_loadu_ps(&in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      // in2/max(in3,eps) from a reciprocal approximation, spread to each
+      // complex
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_mul_ps(ld1, _mm512_rcp14_ps(sc)); // in2*(~1/max(in3,eps))
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld3);
+    }
+    // handle remaining elements (note len&15 == len%16), the unused lanes of
+    // the divisor are masked out so they don't multiply 0 by INF when eps <= 0
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_mul_ps(ld1, _mm512_maskz_rcp14_ps(mask16(rem), sc));
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), mk, ld3);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      sc = _mm512_max_ps(ep, sc);
+      ld1 = _mm512_mul_ps(ld1, _mm512_maskz_rcp14_ps(mask16(rem), sc));
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
+    }
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2")))
+  inline void multDivr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in2/max(in3,eps) from a reciprocal approximation, spread to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_mul_ps(ld1, _mm256_rcp_ps(sc)); // in2*(~1/max(in3,eps))
+      sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_mul_ps(ld1, _mm256_rcp_ps(sc)); // in2*(~1/max(in3,eps))
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void multDivr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc, tmp;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in2/max(in3,eps) from a reciprocal approximation, spread to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_mul_ps(ld1, _mm256_rcp_ps(sc)); // in2*(~1/max(in3,eps))
+      sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+      tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+      ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+      sc = tmp;
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      ld1 = _mm256_mul_ps(ld1, _mm256_rcp_ps(sc)); // in2*(~1/max(in3,eps))
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+        sc = tmp;
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        sc = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void multDivr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      const float sc = in2[i]/std::max(in3[i], eps);
       out[i].real(in1[i].real()*sc);
       out[i].imag(in1[i].imag()*sc);
     }
@@ -7886,6 +8359,270 @@ namespace EVM
     for(int i=0; i<len; ++i)
     {
       const float sc = in2[i]/in3[i];
+      out[i].real(in1[i].real()*sc);
+      out[i].imag(in1[i].imag()*sc);
+    }
+    return;
+  }
+
+  // complex x real / real with epsilon compare, reciprocal approx. and 1 stage
+  // Newton-Raphson refinement
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void multDivnr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m512 ld1, ld2, ld3, sc, inv, q;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m512 ep = _mm512_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m512i p1 = _mm512_setr_epi32(0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7);
+    const __m512i p2 = _mm512_setr_epi32(8,8,9,9,10,10,11,11,12,12,13,13,14,14,
+        15,15);
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 complex elements (2 registers)
+    {
+      ld1 = _mm512_loadu_ps(&in2[i]);
+      sc = _mm512_loadu_ps(&in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i+8]));
+      // in2/max(in3,eps) from a reciprocal approximation r and one
+      // newton-raphson stage applied to the quotient rather than to r
+      // (q = q0+r*(in2-d*q0) with d = max(in3,eps) and q0 = in2*r), with FMA
+      // this costs the same and is more accurate, then spread it to each
+      // complex
+      sc = _mm512_max_ps(ep, sc);          // d
+      inv = _mm512_rcp14_ps(sc);           // r
+      q = _mm512_mul_ps(ld1, inv);         // q0 = in2*r
+      ld1 = _mm512_fnmadd_ps(sc, q, ld1);  // in2-d*q0
+      ld1 = _mm512_fmadd_ps(ld1, inv, q);  // q0+r*(in2-d*q0)
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i+8]), ld3);
+    }
+    // handle remaining elements (note len&15 == len%16), the unused lanes of
+    // the divisor are masked out so they don't multiply 0 by INF when eps <= 0
+    const int rem = len&15;
+    if(rem>8) // if remainder is > 8, need 2 registers worth
+    {
+      const __mmask16 mk = mask16((rem-8)<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i+8]));
+      sc = _mm512_max_ps(ep, sc);
+      inv = _mm512_maskz_rcp14_ps(mask16(rem), sc);
+      q = _mm512_mul_ps(ld1, inv);
+      ld1 = _mm512_fnmadd_ps(sc, q, ld1);
+      ld1 = _mm512_fmadd_ps(ld1, inv, q);
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld1 = _mm512_permutexvar_ps(p2, ld1); // [Q8,Q8,Q9,Q9,...,Q15,Q15]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      ld3 = _mm512_mul_ps(ld3, ld1);
+      _mm512_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i+8]), mk, ld3);
+    }
+    else if(rem)
+    {
+      const __mmask16 mk = mask16(rem<<1); // 2 floats per complex
+      ld1 = _mm512_maskz_loadu_ps(mask16(rem), &in2[i]);
+      sc = _mm512_maskz_loadu_ps(mask16(rem), &in3[i]);
+      ld2 = _mm512_maskz_loadu_ps(mk,
+          reinterpret_cast<float const *>(&in1[i]));
+      sc = _mm512_max_ps(ep, sc);
+      inv = _mm512_maskz_rcp14_ps(mask16(rem), sc);
+      q = _mm512_mul_ps(ld1, inv);
+      ld1 = _mm512_fnmadd_ps(sc, q, ld1);
+      ld1 = _mm512_fmadd_ps(ld1, inv, q);
+      sc = _mm512_permutexvar_ps(p1, ld1);  // [Q0,Q0,Q1,Q1,...,Q7,Q7]
+      ld2 = _mm512_mul_ps(ld2, sc);
+      _mm512_mask_storeu_ps(reinterpret_cast<float *>(&out[i]), mk, ld2);
+    }
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void multDivnr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc, inv, q;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // indices to copy each real to both parts of a complex element
+    const __m256i p1 = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+    const __m256i p2 = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in2/max(in3,eps) from a reciprocal approximation r and one
+      // newton-raphson stage applied to the quotient rather than to r
+      // (q = q0+r*(in2-d*q0) with d = max(in3,eps) and q0 = in2*r), with FMA
+      // this costs the same and is more accurate, then spread it to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);          // d
+      inv = _mm256_rcp_ps(sc);             // r
+      q = _mm256_mul_ps(ld1, inv);         // q0 = in2*r
+      ld1 = _mm256_fnmadd_ps(sc, q, ld1);  // in2-d*q0
+      ld1 = _mm256_fmadd_ps(ld1, inv, q);  // q0+r*(in2-d*q0)
+      sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+      ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      inv = _mm256_rcp_ps(sc);
+      q = _mm256_mul_ps(ld1, inv);
+      ld1 = _mm256_fnmadd_ps(sc, q, ld1);
+      ld1 = _mm256_fmadd_ps(ld1, inv, q);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld1 = _mm256_permutevar8x32_ps(ld1, p2); // [Q4,Q4,Q5,Q5,Q6,Q6,Q7,Q7]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_permutevar8x32_ps(ld1, p1);  // [Q0,Q0,Q1,Q1,Q2,Q2,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void multDivnr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    if(len<=0) return;
+    __m256 ld1, ld2, ld3, sc, tmp, inv;
+    // note: max_ps returns the second operand on a tie or NaN, so in3 goes
+    // second to match std::max(in3[i], eps) in the default version
+    const __m256 ep = _mm256_set1_ps(eps);
+    // constant for newton-raphson refinement of reciprocal approximation
+    const __m256 two = _mm256_set1_ps(2.0f);
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 complex elements (2 registers)
+    {
+      ld1 = _mm256_loadu_ps(&in2[i]);
+      sc = _mm256_loadu_ps(&in3[i]);
+      ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+      ld3 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i+4]));
+      // in2/max(in3,eps) from a reciprocal approximation and one
+      // newton-raphson stage (new = old*(2-orig*old)), then spread it to each
+      // complex
+      sc = _mm256_max_ps(ep, sc);  // orig
+      inv = _mm256_rcp_ps(sc);     // old
+      sc = _mm256_mul_ps(sc, inv); // orig*old
+      sc = _mm256_sub_ps(two, sc); // 2-orig*old
+      sc = _mm256_mul_ps(sc, inv); // old*(2-orig*old)
+      ld1 = _mm256_mul_ps(ld1, sc);
+      sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+      ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+      tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+      ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+      sc = tmp;
+      ld2 = _mm256_mul_ps(ld2, sc);
+      ld3 = _mm256_mul_ps(ld3, ld1);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+      _mm256_storeu_ps(reinterpret_cast<float *>(&out[i+4]), ld3);
+    }
+    // handle remaining elements (note len&7 == len%8)
+    const int rem = len&7;
+    if(rem)
+    {
+      // note msk2 accounts for 2 reals per element for the complex buffer
+      const __m256i msk1 = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      ld1 = _mm256_maskload_ps(&in2[i], msk1);
+      sc = _mm256_maskload_ps(&in3[i], msk1);
+      sc = _mm256_max_ps(ep, sc);
+      inv = _mm256_rcp_ps(sc);
+      sc = _mm256_mul_ps(sc, inv);
+      sc = _mm256_sub_ps(two, sc);
+      sc = _mm256_mul_ps(sc, inv);
+      ld1 = _mm256_mul_ps(ld1, sc);
+      if(rem>4) // if remainder is > 4, need 2 registers worth
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[(rem-4)<<1]));
+        ld2 = _mm256_loadu_ps(reinterpret_cast<float const *>(&in1[i]));
+        ld3 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i+4]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        tmp = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld1 = _mm256_permute2f128_ps(sc, ld1, 0x31); // [Q4,Q4,...,Q7,Q7]
+        sc = tmp;
+        ld2 = _mm256_mul_ps(ld2, sc);
+        ld3 = _mm256_mul_ps(ld3, ld1);
+        _mm256_storeu_ps(reinterpret_cast<float *>(&out[i]), ld2);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i+4]), msk2, ld3);
+      }
+      else
+      {
+        const __m256i msk2 = _mm256_load_si256(
+            reinterpret_cast<__m256i const *>(masks[rem<<1]));
+        ld2 = _mm256_maskload_ps(reinterpret_cast<float const *>(
+            &in1[i]), msk2);
+        sc = _mm256_unpacklo_ps(ld1, ld1);  // [Q0,Q0,Q1,Q1,Q4,Q4,Q5,Q5]
+        ld1 = _mm256_unpackhi_ps(ld1, ld1); // [Q2,Q2,Q3,Q3,Q6,Q6,Q7,Q7]
+        sc = _mm256_permute2f128_ps(sc, ld1, 0x20); // [Q0,Q0,...,Q3,Q3]
+        ld2 = _mm256_mul_ps(ld2, sc);
+        _mm256_maskstore_ps(reinterpret_cast<float *>(&out[i]), msk2, ld2);
+      }
+    }
+    return;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void multDivnr(complex<float> const * const in1,
+      float const * const in2, float const * const in3, const int len,
+      complex<float> * const out, const float eps)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      const float sc = in2[i]/std::max(in3[i], eps);
       out[i].real(in1[i].real()*sc);
       out[i].imag(in1[i].imag()*sc);
     }

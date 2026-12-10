@@ -1789,6 +1789,10 @@ static void checkPolarSplit(const char* name, const float* const magBuf,
 // the true versions, and for the approximations only under DAZ, where every
 // path sees them as zero: without it, AVX/AVX2 rcp_ps and rsqrt_ps still
 // treat them as zero (giving INF) while AVX-512 and the defaults do not.
+// quotNR is for multDivnr, whose AVX-512 and AVX2 versions refine the
+// quotient s*r rather than r: it also accepts NaN where the divisor (after
+// eps) is a zero or an infinity, and a zero of either sign where the result
+// is an exact zero, as its doc comment allows.
 //==============================================================================
 static uint32_t floatBits(const float v)
 {
@@ -1867,7 +1871,8 @@ static InvWant invWant(float x, const bool sqrtForm, const bool useEps,
 template<class FEVM>
 static void checkInvSpecial(const char* name, const double tol,
                             const bool approx, const bool sqrtForm,
-                            const bool scaled, FEVM runEvm)
+                            const bool scaled, FEVM runEvm,
+                            const bool quotNR = false)
 {
   ++gTests;
   const bool daz = (_mm_getcsr() & _MM_DENORMALS_ZERO_MASK) ==
@@ -1903,6 +1908,15 @@ static void checkInvSpecial(const char* name, const double tol,
       const float g = out[i];
       bool ok;
       ++compared;
+      if(quotNR)
+      {
+        // the divisor after eps and DAZ, as invWant sees it
+        float d = in[i];
+        if(useEps && !bitsNan(d) && d < GEPS) d = GEPS;
+        if(daz && bitsDenormal(d)) d = 0.0f;
+        if((bitsZero(d) || bitsInf(d)) && bitsNan(g)) continue;
+        if(w.kind == 3 && bitsZero(g)) continue;
+      }
       if(w.kind == 1)      ok = bitsNan(g);
       else if(w.kind == 2) ok = bitsInf(g) && bitsNeg(g) == w.neg;
       else if(w.kind == 3) ok = bitsZero(g) && bitsNeg(g) == w.neg;
@@ -3971,6 +3985,28 @@ int main(int argc, char** argv)
       { EVM::multDivnr(a, b, gBf.data(), n, o); },
     [](int k){ return toCdbl(gAc[k]) * toCdbl(gAf[k]) / toCdbl(gBf[k]); });
 
+  // with eps: out = in1 * in2 / max(in3, eps)
+  check<complex<float>, float, complex<float> >(
+    "multDiv(complex,float,float) eps", TOL_EXACT, Ac, Af,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
+      { EVM::multDiv(a, b, gBf.data(), n, o, GEPS); },
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gAf[k]) /
+                      toCdbl(std::max(gBf[k], GEPS)); });
+
+  check<complex<float>, float, complex<float> >(
+    "multDivr(complex,float,float) eps", TOL_RCP, Ac, Af,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
+      { EVM::multDivr(a, b, gBf.data(), n, o, GEPS); },
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gAf[k]) /
+                      toCdbl(std::max(gBf[k], GEPS)); });
+
+  check<complex<float>, float, complex<float> >(
+    "multDivnr(complex,float,float) eps", TOL_NR, Ac, Af,
+    [](const complex<float>* a, const float* b, int n, complex<float>* o)
+      { EVM::multDivnr(a, b, gBf.data(), n, o, GEPS); },
+    [](int k){ return toCdbl(gAc[k]) * toCdbl(gAf[k]) /
+                      toCdbl(std::max(gBf[k], GEPS)); });
+
   //--- div / divnr / divr : out = in1 / in2 ---------------------------------
   // Same maths three ways: true divide, reciprocal + one Newton-Raphson
   // refinement stage, and bare reciprocal.  Only the tolerance differs.
@@ -4379,6 +4415,40 @@ int main(int argc, char** argv)
           else  EVM::divr(sc.data(), a, n, r.data());
           for(int i=0; i<n; ++i) o[i] = part ? r[i].imag() : r[i].real();
         });
+    // multDiv, multDivr and multDivnr with in1 = (1, 1) and every in2 equal
+    // to the scale compute what invs, invrs and invnrs do, in both parts
+    for(int which=0; which<3; ++which)
+    for(int part=0; part<2; ++part)
+    {
+      static const char* const names[3][2] = {
+        {"multDiv special re", "multDiv special im"},
+        {"multDivr special re", "multDivr special im"},
+        {"multDivnr special re", "multDivnr special im"}};
+      const double tols[3] = {TOL_EXACT, TOL_RCP, TOL_NR};
+      checkInvSpecial(names[which][part], tols[which], which != 0, false, true,
+        [which, part](const float* a, int n, float* o, bool e, float s)
+        {
+          const std::vector<complex<float> > one(n, complex<float>(1.0f, 1.0f));
+          const std::vector<float> sc(n, s);
+          std::vector<complex<float> > r(n);
+          if(which == 0)
+          {
+            if(e) EVM::multDiv(one.data(), sc.data(), a, n, r.data(), GEPS);
+            else  EVM::multDiv(one.data(), sc.data(), a, n, r.data());
+          }
+          else if(which == 1)
+          {
+            if(e) EVM::multDivr(one.data(), sc.data(), a, n, r.data(), GEPS);
+            else  EVM::multDivr(one.data(), sc.data(), a, n, r.data());
+          }
+          else
+          {
+            if(e) EVM::multDivnr(one.data(), sc.data(), a, n, r.data(), GEPS);
+            else  EVM::multDivnr(one.data(), sc.data(), a, n, r.data());
+          }
+          for(int i=0; i<n; ++i) o[i] = part ? r[i].imag() : r[i].real();
+        }, which == 2);
+    }
     if(sqrtSpecial)
     {
       checkInvSpecial("invSqrt(float) special", TOL_EXACT, false, true, false,
