@@ -18,7 +18,7 @@
 //==============================================================================
 // Name: evm_unit_test.cc
 //
-// Purpose: Correctness unit test for evm.h
+// Purpose: Correctness unit test for evm.h and evm_filter.h
 //
 // Created: 2026/09/27
 //
@@ -83,6 +83,7 @@
 #endif
 
 #include "evm.h"
+#include "evm_filter.h"
 
 using std::complex;
 typedef complex<double> cdbl;
@@ -1207,6 +1208,348 @@ static void checkGather(const char* name, const double tol, FEVM runEvm,
   if(nbad)   printf(", %d wrong", nbad);
   if(nstray) printf(", %d past end", nstray);
   if(nfault) printf(", %d read past the input", nfault);
+  printf("]\n");
+  if(nbad + nstray + nfault > nshown)
+    printf("      ... %d further problems not shown\n",
+           nbad + nstray + nfault - nshown);
+}
+
+//==============================================================================
+// Filter test drivers (filter, dynamicFilter)
+//
+//   runEvm(in, len, stride, filt, flen, out)          calls filter
+//   runEvm(in, idx, len, filts, fidx, flen, out)      calls dynamicFilter
+//
+// Each output is a dot-product, checked as in checkDot(): each component
+// within (m+1)*2^-24 times the sum of the magnitudes of its m product terms
+// (m = 2*flen for complex data and taps, otherwise flen), and exactly 0 for
+// flen = 0.  Both run at every length in gLengths, for 0 to 129 taps (every
+// remainder for registers of 4, 8 and 16 elements).  filter also runs at
+// strides 0 to 3, 5 and 17 (the lengths past 129 only at strides 1 and 3,
+// which use the two kernel shapes), out of place and, for stride >= 1 (>= 2
+// when real data gives complex outputs, which take twice its floats), in
+// place.  The input is copied into a buffer that ends right after the last
+// sample the outputs read, (len-1)*stride+flen, and the taps into one that
+// ends after the last tap, both followed by NaN, so a read past either end
+// shows up as a NaN output.  The output buffer is filled with the sentinel,
+// and everything past out[len-1] must be left as it was (in place, the rest
+// of the input).  dynamicFilter runs on random indices into one input buffer
+// and into a bank of filters (at offsets that aren't multiples of flen), with
+// the last index of each that the buffers allow among them.  Negative and zero
+// lengths must be a no-op.  The kernels compute whole groups of outputs, and
+// the lanes past the last output aren't stored, so a read past the end for
+// them would leave no NaN; on unix-like systems a further mode puts the input
+// and the taps right before an inaccessible page, where such a read faults
+// (the fault is caught and reported).
+//==============================================================================
+static const int FILT_TAPS[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23,
+    24, 31, 32, 33, 47, 48, 63, 64, 65, 100, 127, 128, 129};
+#if defined(__unix__)
+static const int FILT_MODES = 3; // out of place, in place, guard pages
+#else
+static const int FILT_MODES = 2;
+#endif
+
+// random data for the filter tests, drawn once from the seeded generator
+template<class T> static T filtRand(std::mt19937& r);
+template<> float filtRand<float>(std::mt19937& r)
+{
+  return std::uniform_real_distribution<float>(-1.0f, 1.0f)(r);
+}
+template<> complex<float> filtRand<complex<float> >(std::mt19937& r)
+{
+  const float re = filtRand<float>(r);
+  return complex<float>(re, filtRand<float>(r));
+}
+
+// compares one output with its dot-product in double, returns false if wrong
+template<class TI, class TF, class TO>
+static bool filtCheckOne(const TI* const x, const TF* const h, const int flen,
+                         const TO got, double& worstRel, double& rdiff,
+                         cdbl& want)
+{
+  const int    terms = (IsComplex<TI>::value && IsComplex<TF>::value) ? 2 : 1;
+  const double u     = std::ldexp(1.0, -24);
+  want = 0.0;
+  double absRe = 0.0, absIm = 0.0;
+  for(int j=0; j<flen; ++j)
+  {
+    const cdbl a = toCdbl(x[j]);
+    const cdbl b = toCdbl(h[j]);
+    want  += a*b;
+    absRe += std::fabs(a.real()*b.real()) + std::fabs(a.imag()*b.imag());
+    absIm += std::fabs(a.real()*b.imag()) + std::fabs(a.imag()*b.real());
+  }
+  const cdbl   g   = toCdbl(got);
+  const double tol = (terms*flen + 1)*u;
+  const double dRe = std::fabs(g.real() - want.real());
+  const double dIm = std::fabs(g.imag() - want.imag());
+  rdiff = std::max((absRe > 0.0) ? dRe/absRe : dRe,
+                   (absIm > 0.0) ? dIm/absIm : dIm);
+  const bool ok = (flen > 0) ? (rdiff <= tol) : (g == cdbl(0.0, 0.0));
+  if(ok && rdiff > worstRel) worstRel = rdiff;
+  return ok;
+}
+
+// calls f out of line, so that the kernels aren't inlined into the function
+// that calls sigsetjmp (g++ takes many minutes to compile them there)
+template<class F>
+__attribute__((noinline)) static void filtCall(F& f) { f(); }
+
+// runs f, catching a fault (on unix-like systems), returns true if it faulted
+template<class F>
+static bool filtRunGuarded(F f)
+{
+#if defined(__unix__)
+  struct sigaction sa, old;
+  std::memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = onFault;
+  sigaction(SIGSEGV, &sa, &old);
+  const bool fault = (sigsetjmp(gFaultJmp, 1) != 0);
+  if(!fault) filtCall(f);
+  sigaction(SIGSEGV, &old, NULL);
+  return fault;
+#else
+  f();
+  return false;
+#endif
+}
+
+template<class TI, class TF, class FEVM>
+static void checkFilter(const char* name, FEVM runEvm)
+{
+  typedef decltype(TI()*TF()) TO;
+  ++gTests;
+  const bool cplx = IsComplex<TO>::value;
+  const bool wide = !IsComplex<TI>::value && IsComplex<TO>::value;
+  const int  strides[] = {1, 2, 3, 0, 5, 17};
+  const int  maxIn = (MAXLEN-1)*17 + 129;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const char* const modeName[] = {"", " (in place)",
+                                  " (buffers end at a guard page)"};
+  std::mt19937 r(gRng());
+  std::vector<TI> data(maxIn);
+  std::vector<TF> taps(129);
+  for(auto& v : data) v = filtRand<TI>(r);
+  for(auto& v : taps) v = filtRand<TF>(r);
+  const int outIn = wide ? 2 : 1; // TI elements that hold one output
+#if defined(__unix__)
+  GuardedBuf gin(maxIn*sizeof(TI)/sizeof(float));
+  GuardedBuf gh(129*sizeof(TF)/sizeof(float));
+#endif
+
+  long   compared = 0;
+  int    nbad = 0, nshown = 0, nstray = 0, nfault = 0;
+  double worstRel = 0.0;
+  for(const int fl : FILT_TAPS)
+  for(const int st : strides)
+  for(size_t li=0; li<gLengths.size(); ++li)
+  for(int mode=0; mode<FILT_MODES; ++mode)
+  {
+    const int len   = gLengths[li];
+    const int valid = (len > 0) ? len : 0;
+    if(mode == 1 && st < (wide ? 2 : 1)) continue;
+    // the long lengths only at strides 1 and 3 (the two kernel shapes)
+    if(len > 129 && st != 1 && st != 3) continue;
+    const int need = valid ? (valid-1)*st + fl : 0;  // input samples read
+    const int bufN = std::max(need, outIn*valid) + GUARD;
+    std::vector<TI> in(bufN, TI(nan));
+    std::vector<TF> h(fl + GUARD, TF(nan));
+    for(int k=0; k<need; ++k) in[k] = data[k];
+    for(int k=0; k<fl; ++k) h[k] = taps[k];
+    const std::vector<TI> orig(in);
+    std::vector<TO> outBuf(valid + GUARD, sentinel<TO>());
+    TO* const out = (mode == 1) ? reinterpret_cast<TO*>(in.data())
+                                : outBuf.data();
+    if(mode == 2)
+    {
+#if defined(__unix__)
+      TI* const ci = reinterpret_cast<TI*>(gin.end) - need;
+      TF* const ch = reinterpret_cast<TF*>(gh.end) - fl;
+      std::copy(data.begin(), data.begin()+need, ci);
+      std::copy(taps.begin(), taps.begin()+fl, ch);
+      if(filtRunGuarded([&]{ runEvm(ci, len, st, ch, fl, out); }))
+      {
+        ++nfault;
+        if(nshown < MAX_REPORT)
+        {
+          ++nshown;
+          printf("      flen=%-3d stride=%-2d len=%-5d READ PAST THE END%s\n",
+                 fl, st, len, modeName[mode]);
+        }
+        continue;
+      }
+#endif
+    }
+    else runEvm(in.data(), len, st, h.data(), fl, out);
+
+    for(int i=0; i<valid; ++i)
+    {
+      double rdiff;
+      cdbl   want;
+      ++compared;
+      if(filtCheckOne(&data[i*st], taps.data(), fl, out[i], worstRel, rdiff,
+                      want)) continue;
+      ++nbad;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      flen=%-3d stride=%-2d len=%-5d out[%d] evm=%s "
+               "baseline=%s reldiff=%.6g%s\n", fl, st, len, i,
+               format(toCdbl(out[i]), cplx).c_str(),
+               format(want, cplx).c_str(), rdiff, modeName[mode]);
+      }
+    }
+    // everything past out[len-1]: the sentinel, or in place the input
+    bool stray = false;
+    if(mode == 1)
+    {
+      const unsigned char* a = reinterpret_cast<const unsigned char*>(
+          in.data()) + valid*sizeof(TO);
+      const unsigned char* b = reinterpret_cast<const unsigned char*>(
+          orig.data()) + valid*sizeof(TO);
+      stray = std::memcmp(a, b, bufN*sizeof(TI) - valid*sizeof(TO)) != 0;
+    }
+    else
+      for(int k=valid; k<valid+GUARD; ++k)
+        if(!isSentinel(outBuf[k])) stray = true;
+    if(stray)
+    {
+      ++nstray;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      flen=%-3d stride=%-2d len=%-5d WROTE PAST END%s\n", fl,
+               st, len, modeName[mode]);
+      }
+    }
+  }
+  const bool pass = (nbad == 0 && nstray == 0 && nfault == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, tol (%sflen+1)*2^-24, worst rel %.3e",
+         name, pass ? "PASS" : "FAIL", compared, IsComplex<TI>::value &&
+         IsComplex<TF>::value ? "2*" : "", worstRel);
+  if(nbad)   printf(", %d wrong", nbad);
+  if(nstray) printf(", %d past end", nstray);
+  if(nfault) printf(", %d read past end", nfault);
+  printf("]\n");
+  if(nbad + nstray + nfault > nshown)
+    printf("      ... %d further problems not shown\n",
+           nbad + nstray + nfault - nshown);
+}
+
+template<class TI, class TF, class FEVM>
+static void checkDynFilter(const char* name, FEVM runEvm)
+{
+  typedef decltype(TI()*TF()) TO;
+  ++gTests;
+  const bool cplx = IsComplex<TO>::value;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const int nIn = 2*MAXLEN + 129 + 7;    // input samples
+  const int nBank = 5*129 + 3;           // taps in the filter bank
+  std::mt19937 r(gRng());
+  std::vector<TI> data(nIn);
+  std::vector<TF> bank(nBank);
+  for(auto& v : data) v = filtRand<TI>(r);
+  for(auto& v : bank) v = filtRand<TF>(r);
+#if defined(__unix__)
+  GuardedBuf gin(nIn*sizeof(TI)/sizeof(float));
+  GuardedBuf gh(nBank*sizeof(TF)/sizeof(float));
+#endif
+
+  long   compared = 0;
+  int    nbad = 0, nshown = 0, nstray = 0, nfault = 0;
+  double worstRel = 0.0;
+  for(const int fl : FILT_TAPS)
+  {
+    // buffers that end right after the last sample and tap that may be read
+    const int lastIn = nIn - fl, lastF = nBank - fl;
+    std::vector<TI> in(nIn + GUARD, TI(nan));
+    std::vector<TF> h(nBank + GUARD, TF(nan));
+    std::copy(data.begin(), data.end(), in.begin());
+    std::copy(bank.begin(), bank.end(), h.begin());
+    for(size_t li=0; li<gLengths.size(); ++li)
+    for(int mode=0; mode<FILT_MODES; mode+=2) // out of place, guard pages
+    {
+      const int len   = gLengths[li];
+      const int valid = (len > 0) ? len : 0;
+      std::vector<int> idx(valid + GUARD, -1000000), fidx(valid + GUARD,
+          -1000000);
+      for(int i=0; i<valid; ++i)
+      {
+        idx[i]  = std::uniform_int_distribution<int>(0, lastIn)(r);
+        fidx[i] = std::uniform_int_distribution<int>(0, lastF)(r);
+      }
+      // the last index each buffer allows, on the first and last outputs
+      if(valid)
+      {
+        idx[valid-1] = lastIn;
+        fidx[0] = lastF;
+      }
+      std::vector<TO> out(valid + GUARD, sentinel<TO>());
+      if(mode == 2)
+      {
+#if defined(__unix__)
+        TI* const ci = reinterpret_cast<TI*>(gin.end) - nIn;
+        TF* const ch = reinterpret_cast<TF*>(gh.end) - nBank;
+        std::copy(data.begin(), data.end(), ci);
+        std::copy(bank.begin(), bank.end(), ch);
+        if(filtRunGuarded([&]{ runEvm(ci, idx.data(), len, ch, fidx.data(),
+                                      fl, out.data()); }))
+        {
+          ++nfault;
+          if(nshown < MAX_REPORT)
+          {
+            ++nshown;
+            printf("      flen=%-3d len=%-5d READ PAST THE END (buffers end "
+                   "at a guard page)\n", fl, len);
+          }
+          continue;
+        }
+#endif
+      }
+      else runEvm(in.data(), idx.data(), len, h.data(), fidx.data(), fl,
+                  out.data());
+      for(int i=0; i<valid; ++i)
+      {
+        double rdiff;
+        cdbl   want;
+        ++compared;
+        if(filtCheckOne(&data[idx[i]], &bank[fidx[i]], fl, out[i], worstRel,
+                        rdiff, want)) continue;
+        ++nbad;
+        if(nshown < MAX_REPORT)
+        {
+          ++nshown;
+          printf("      flen=%-3d len=%-5d out[%d] evm=%s baseline=%s "
+                 "reldiff=%.6g%s\n", fl, len, i,
+                 format(toCdbl(out[i]), cplx).c_str(),
+                 format(want, cplx).c_str(), rdiff,
+                 mode ? " (buffers end at a guard page)" : "");
+        }
+      }
+      for(int k=valid; k<valid+GUARD; ++k)
+      {
+        if(isSentinel(out[k])) continue;
+        ++nstray;
+        if(nshown < MAX_REPORT)
+        {
+          ++nshown;
+          printf("      flen=%-3d len=%-5d element %d WROTE PAST END\n", fl,
+                 len, k);
+        }
+        break;
+      }
+    }
+  }
+  const bool pass = (nbad == 0 && nstray == 0 && nfault == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, tol (%sflen+1)*2^-24, worst rel %.3e",
+         name, pass ? "PASS" : "FAIL", compared, IsComplex<TI>::value &&
+         IsComplex<TF>::value ? "2*" : "", worstRel);
+  if(nbad)   printf(", %d wrong", nbad);
+  if(nstray) printf(", %d past end", nstray);
+  if(nfault) printf(", %d read past end", nfault);
   printf("]\n");
   if(nbad + nstray + nfault > nshown)
     printf("      ... %d further problems not shown\n",
@@ -4601,6 +4944,37 @@ int main(int argc, char** argv)
       { r[0] = EVM::dotpcRev(a, b, n); }, true, true);
 
   //--- dotpMagSq / dotpcMagSq : |sum of in1 * in2|^2 -------------------------
+  //--- filter / dynamicFilter : series of dot-products ----------------------
+  printf("\nfilter / dynamicFilter  (series of dot-products)\n");
+  checkFilter<float, float>("filter(float,float)",
+    [](const float* a, int n, int s, const float* f, int fl, float* o)
+      { EVM::filter(a, n, s, f, fl, o); });
+  checkFilter<complex<float>, complex<float> >("filter(complex,complex)",
+    [](const complex<float>* a, int n, int s, const complex<float>* f, int fl,
+       complex<float>* o) { EVM::filter(a, n, s, f, fl, o); });
+  checkFilter<complex<float>, float>("filter(complex,float)",
+    [](const complex<float>* a, int n, int s, const float* f, int fl,
+       complex<float>* o) { EVM::filter(a, n, s, f, fl, o); });
+  checkFilter<float, complex<float> >("filter(float,complex)",
+    [](const float* a, int n, int s, const complex<float>* f, int fl,
+       complex<float>* o) { EVM::filter(a, n, s, f, fl, o); });
+  checkDynFilter<float, float>("dynamicFilter(float,float)",
+    [](const float* a, const int* x, int n, const float* f, const int* fx,
+       int fl, float* o) { EVM::dynamicFilter(a, x, n, f, fx, fl, o); });
+  checkDynFilter<complex<float>, complex<float> >(
+    "dynamicFilter(complex,complex)",
+    [](const complex<float>* a, const int* x, int n, const complex<float>* f,
+       const int* fx, int fl, complex<float>* o)
+      { EVM::dynamicFilter(a, x, n, f, fx, fl, o); });
+  checkDynFilter<complex<float>, float>("dynamicFilter(complex,float)",
+    [](const complex<float>* a, const int* x, int n, const float* f,
+       const int* fx, int fl, complex<float>* o)
+      { EVM::dynamicFilter(a, x, n, f, fx, fl, o); });
+  checkDynFilter<float, complex<float> >("dynamicFilter(float,complex)",
+    [](const float* a, const int* x, int n, const complex<float>* f,
+       const int* fx, int fl, complex<float>* o)
+      { EVM::dynamicFilter(a, x, n, f, fx, fl, o); });
+
   printf("\ndotpMagSq / dotpcMagSq  (magnitude squared of the dot-product)\n");
   checkDotMagSq("dotpMagSq(complex,complex)", Ac, Bc,
     [](const complex<float>* a, const complex<float>* b, int n, float* r)

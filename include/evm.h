@@ -377,6 +377,8 @@
 //    snrCnvrt = converts a normalized correlation quality metric to an SNR
 //        approximation by computing in[i]/max(1-in[i], eps) using a reciprocal
 //        approximation
+//    phaseToIndex = computes the filter indices in a polyphase filter bank
+//        corresponding to a set of input phases in cycles
 //
 //  Important notes on speed/accuracy:
 //    1. Some division methods compute 2 registers worth of divides at once and
