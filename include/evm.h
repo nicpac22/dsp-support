@@ -377,8 +377,6 @@
 //    snrCnvrt = converts a normalized correlation quality metric to an SNR
 //        approximation by computing in[i]/max(1-in[i], eps) using a reciprocal
 //        approximation
-//    phaseToIndex = computes the filter indices in a polyphase filter bank
-//        corresponding to a set of input phases in cycles
 //
 //  Important notes on speed/accuracy:
 //    1. Some division methods compute 2 registers worth of divides at once and
@@ -850,7 +848,6 @@ namespace EVM
       complex<float> const * const in2, const int len,
       complex<float> * const out);
 
-
   //=============================//
   // Three-Input Vector Multiply //
   //=============================//
@@ -932,8 +929,6 @@ namespace EVM
   inline void multDivnr(complex<float> const * const in1,
       float const * const in2, float const * const in3, const int len,
       complex<float> * const out, const float eps);
-  
-  
 
   //===============//
   // Vector Divide //
@@ -1546,7 +1541,6 @@ namespace EVM
   // Convenience wrapper that swaps order of real and complex inputs
   inline complex<float> dotp(complex<float> const * const in1,
       float const * const in2, const int len);
-  
   
   // Point by point complex-conjugate dot-product of two input buffers, second
   // input conjugated, if len <= 0, out will be set to 0
