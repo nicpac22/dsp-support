@@ -30,13 +30,18 @@
 //  tight loop of short dot-products pays the call overhead for each of them;
 //  these functions compute all of them in one call.  Include this file to use
 //  them (it includes evm.h).  The functions are:
+//  
+//  General Filtering
 //    filter = compute a series of dot-products between a buffer of input data
 //        and static set of filter taps
 //    dynamicFilter = compute a series of dot-products between a buffer of
 //        input data and a bank of filters, with dynamic indices for each data
 //        sample and filter
-//  Each has real*real, complex*complex, complex*real and real*complex
-//  versions.
+//
+//  Polyphase filter banks:
+//    polyphaseLookup = computes the filter indices in a polyphase filter bank
+//        closest to a series of input phases in cycles, and the offset of the
+//        input sample to apply each filter at
 //
 //  Important notes on speed/accuracy:
 //    1. filter with stride 1 puts consecutive outputs along the lanes of a
@@ -48,6 +53,13 @@
 //       over a call to dotp per output.
 //    3. The SIMD versions add up the products in a different order than the
 //       default versions, so the results can differ in the last bits.
+//    4. polyphaseLookup finds the nearest filter with an FMA on the AVX512
+//       and AVX2 paths (and with a phase increment, computes the phases with
+//       one), so a phase within rounding error of halfway between two
+//       filters may be matched to a different filter on those paths than on
+//       the AVX and default paths.  The effects will be negligible for large
+//       filter banks but may be pronounced if there are very few filters in
+//       the bank.
 //==============================================================================
 #ifndef EVM_FILTER_H
 #define EVM_FILTER_H
@@ -125,6 +137,66 @@ namespace EVM
   inline void dynamicFilter(float const * const in, int const * const indices,
       const int len, complex<float> const * const filts,
       int const * const findices, const int flen, complex<float> * const out);
+  
+  //=================================//
+  // Polyphase Filter Bank Functions //
+  //=================================//
+  // Compute the index of each filter in a polyphase filter bank with phase
+  // closest to the phases listed in the input buffer in cycles, and the
+  // offset of the input sample to apply it at.  This function assumes the
+  // filters in the polyphase bank interpolate phases
+  // [bankStart : 1.0+bankStart) cycles, with filter k interpolating phase
+  // bankStart+k/nfilters cycles, so phases[i] is matched to
+  // didx[i]+bankStart+k/nfilters cycles.  An optional scale factor may be
+  // provided to multiply the output filter indices by to convert them to the
+  // starting sample of each filter in the bank.  Either output may be the same
+  // as the input buffer.  Note that phases must be finite, with
+  // phases[i]-bankStart within the range of an int.
+  //    phases = input buffer of phases in cycles to compute filter indices of
+  //    len = number of phases in input buffer
+  //    bankStart = phase in cycles of the first filter in the polyphase
+  //        filter bank
+  //    nfilters = number of filters in the bank (must be at least 1)
+  //    scale = multiplier for output filter indices, set to 1 to output the
+  //        filter index, or set to the spacing between filters in samples to
+  //        compute the starting sample of the specific filter in the bank
+  //        (assuming the filters are stored in contiguous memory)
+  //    fidx = output buffer of filter indices times scale, fidx[i]/scale is
+  //        the filter that interpolates phases[i]
+  //    didx = output buffer of offsets (indices) in the input data to apply
+  //        each filter at, i.e. the whole samples of phases[i]-bankStart, or
+  //        offset from the reference sample corresponding to interpolation
+  //        phase 0
+  inline void polyphaseLookup(double const * const phases, const int len,
+      const double bankStart, const int nfilters, const int scale,
+      int * const fidx, int * const didx);
+  
+  // Alternate interface where the list of phases to lookup is computed from
+  // an initial starting phase and linear phase increment per sample: fidx[n]
+  // and didx[n] are the filter index and offset for phase phStart+n*phIncr
+  // cycles, as in the version above.  Each phase is computed from multiplying
+  // by the sample index n, so no rounding builds up over the buffer.  Returns
+  // the phase of the sample after the last one computed, to use as phStart of
+  // the next call for phase continuity.
+  //    phStart = initial phase to compute filter of in cycles
+  //    phIncr = phase increment in cycles used to generate the phase buffer
+  //    len = number of indices to compute
+  //    bankStart = phase in cycles of the first filter in the polyphase
+  //        filter bank
+  //    nfilters = number of filters in the bank (must be at least 1)
+  //    scale = multiplier for output filter indices, set to 1 to output the
+  //        filter index, or set to the spacing between filters in samples to
+  //        compute the starting sample of the specific filter in the bank
+  //        (assuming the filters are stored in contiguous memory)
+  //    fidx = output buffer of filter indices times scale, fidx[n]/scale is
+  //        the filter that interpolates phase phStart+n*phIncr cycles
+  //    didx = output buffer of offsets (indices) in the input data to apply
+  //        each filter at (see the version above)
+  //    EVM::polyphaseLookup = phase in cycles of the sample after the last
+  //        one computed, phStart+len*phIncr (phStart for len <= 0)
+  inline double polyphaseLookup(const double phStart, const double phIncr,
+      const int len, const double bankStart, const int nfilters,
+      const int scale, int * const fidx, int * const didx);
 
   //=========================//
   // Filter Helper Functions //
@@ -588,6 +660,37 @@ namespace EVM
   inline void filtDotCCAvx(float const * const * const data,
       float const * const * const taps, const int nf, const int tr,
       __m256 * const acc);
+
+  //========================================//
+  // Polyphase Filter Bank Helper Functions //
+  //========================================//
+  // Find the filter in a polyphase filter bank nearest to each of 8 phases
+  // and the offset of the input sample to apply it at, for polyphaseLookup.
+  // The phases are relative to the first filter in the bank (bankStart
+  // already subtracted).  Like round() in the default versions, a phase
+  // halfway between two filters is matched to the later one.
+  //    phase = register of 8 phases in cycles, less bankStart
+  //    nfiltReg = register with the number of filters in the bank in every
+  //        lane
+  //    scaleReg = register with the multiplier for the filter indices in
+  //        every lane
+  //    filtIdx = output register of the 8 filter indices times the scale
+  //    dataIdx = output register of the 8 offsets in the input data
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void polyIdx512(const __m512d phase, const __m512d nfiltReg,
+      const __m512d scaleReg, __m256i& filtIdx, __m256i& dataIdx);
+
+  // AVX2 version of polyIdx512, for a register of 4 phases (same parameters,
+  // with 4 indices in each output register)
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void polyIdxAvx2(const __m256d phase, const __m256d nfiltReg,
+      const __m256d scaleReg, __m128i& filtIdx, __m128i& dataIdx);
+
+  // AVX version of polyIdxAvx2, with a multiply and an add in place of the
+  // FMA (same parameters)
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void polyIdxAvx(const __m256d phase, const __m256d nfiltReg,
+      const __m256d scaleReg, __m128i& filtIdx, __m128i& dataIdx);
 
   //=======================================//
   // Filter Helper Function Implementation //
@@ -1814,6 +1917,79 @@ namespace EVM
       acc[n] = _mm256_add_ps(_mm256_unpacklo_ps(flip, acc2[n]),
           _mm256_unpackhi_ps(flip, acc2[n]));
     }
+  }
+
+  //======================================================//
+  // Polyphase Filter Bank Helper Function Implementation //
+  //======================================================//
+  // Nearest filter and input offset of 8 phases (less bankStart)
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void polyIdx512(const __m512d phase, const __m512d nfiltReg,
+      const __m512d scaleReg, __m256i& filtIdx, __m256i& dataIdx)
+  {
+    const __m512d one = _mm512_set1_pd(1.0);
+    // the largest double below 0.5: floor(x+half) is round(x) for every
+    // x >= 0 (floor(x+0.5) would round 0.49999999999999994 up to 1)
+    const __m512d half = _mm512_set1_pd(0.5-0x1p-54);
+    // whole samples, then the nearest filter: the position in the bank in
+    // filters (0 to nfilters) plus half, with one rounding in the FMA, where
+    // the default versions round the position before round() (the two can
+    // only differ for a position within rounding error of halfway between
+    // two filters)
+    __m512d whole = _mm512_roundscale_pd(phase,
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    __m512d filt = _mm512_roundscale_pd(_mm512_fmadd_pd(
+        _mm512_sub_pd(phase, whole), nfiltReg, half),
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    // filter nfilters is filter 0 of the next sample
+    const __mmask8 wrap = _mm512_cmp_pd_mask(filt, nfiltReg, _CMP_EQ_OQ);
+    filt = _mm512_mask_sub_pd(filt, wrap, filt, nfiltReg);
+    whole = _mm512_mask_add_pd(whole, wrap, whole, one);
+    filtIdx = _mm512_cvttpd_epi32(_mm512_mul_pd(filt, scaleReg));
+    dataIdx = _mm512_cvttpd_epi32(whole);
+  }
+
+  // Nearest filter and input offset of 4 phases (less bankStart)
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void polyIdxAvx2(const __m256d phase, const __m256d nfiltReg,
+      const __m256d scaleReg, __m128i& filtIdx, __m128i& dataIdx)
+  {
+    // as polyIdx512, with compares into all-ones lanes in place of masks
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d half = _mm256_set1_pd(0.5-0x1p-54);
+    __m256d whole = _mm256_round_pd(phase,
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    __m256d filt = _mm256_round_pd(_mm256_fmadd_pd(
+        _mm256_sub_pd(phase, whole), nfiltReg, half),
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    // filter nfilters is filter 0 of the next sample
+    const __m256d wrap = _mm256_cmp_pd(filt, nfiltReg, _CMP_EQ_OQ);
+    filt = _mm256_andnot_pd(wrap, filt);
+    whole = _mm256_add_pd(whole, _mm256_and_pd(wrap, one));
+    filtIdx = _mm256_cvttpd_epi32(_mm256_mul_pd(filt, scaleReg));
+    dataIdx = _mm256_cvttpd_epi32(whole);
+  }
+
+  // Nearest filter and input offset of 4 phases (less bankStart)
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void polyIdxAvx(const __m256d phase, const __m256d nfiltReg,
+      const __m256d scaleReg, __m128i& filtIdx, __m128i& dataIdx)
+  {
+    // as polyIdxAvx2, with the position rounded before the add of half, as
+    // in the default versions
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d half = _mm256_set1_pd(0.5-0x1p-54);
+    __m256d whole = _mm256_round_pd(phase,
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    __m256d filt = _mm256_round_pd(_mm256_add_pd(_mm256_mul_pd(
+        _mm256_sub_pd(phase, whole), nfiltReg), half),
+        _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    // filter nfilters is filter 0 of the next sample
+    const __m256d wrap = _mm256_cmp_pd(filt, nfiltReg, _CMP_EQ_OQ);
+    filt = _mm256_andnot_pd(wrap, filt);
+    whole = _mm256_add_pd(whole, _mm256_and_pd(wrap, one));
+    filtIdx = _mm256_cvttpd_epi32(_mm256_mul_pd(filt, scaleReg));
+    dataIdx = _mm256_cvttpd_epi32(whole);
   }
 
   //================================//
@@ -3614,6 +3790,377 @@ namespace EVM
       out[i].imag(im);
     }
     return;
+  }
+
+  //================================================//
+  // Polyphase Filter Bank Function Implementations //
+  //================================================//
+  // filter index lookup from a buffer of phases
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline void polyphaseLookup(double const * const phases, const int len,
+      const double bankStart, const int nfilters, const int scale,
+      int * const fidx, int * const didx)
+  {
+    // 16 phases per pass in 2 registers of 8 doubles, whose indices
+    // polyIdx512 converts to 8 ints each.  A pass loads its phases before it
+    // stores the indices, which only reach the front of the phases it has
+    // loaded, so either output may be on top of the input
+    const __m512d start = _mm512_set1_pd(bankStart);
+    const __m512d nfiltReg = _mm512_set1_pd(nfilters);
+    const __m512d scaleReg = _mm512_set1_pd(scale);
+    __m256i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 phases
+    {
+      polyIdx512(_mm512_sub_pd(_mm512_loadu_pd(&phases[i]), start), nfiltReg,
+          scaleReg, filt1, data1);
+      polyIdx512(_mm512_sub_pd(_mm512_loadu_pd(&phases[i+8]), start), nfiltReg,
+          scaleReg, filt2, data2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&fidx[i]), filt1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&fidx[i+8]), filt2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&didx[i]), data1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&didx[i+8]), data2);
+    }
+    // the last 1-15 phases, with masks (a zero mask reads and writes
+    // nothing); the 8 indices of each register are stored from the low half
+    // of a 512-bit register, since masked 256-bit stores need AVX512VL
+    if(i<len)
+    {
+      const __mmask16 m1 = mask16(std::min(len-i, 8));
+      const __mmask16 m2 = mask16(std::max(len-i-8, 0));
+      polyIdx512(_mm512_sub_pd(_mm512_maskz_loadu_pd(
+          static_cast<__mmask8>(m1), &phases[i]), start), nfiltReg, scaleReg,
+          filt1, data1);
+      polyIdx512(_mm512_sub_pd(_mm512_maskz_loadu_pd(
+          static_cast<__mmask8>(m2), &phases[i+8]), start), nfiltReg, scaleReg,
+          filt2, data2);
+      _mm512_mask_storeu_epi32(&fidx[i], m1, _mm512_castsi256_si512(filt1));
+      _mm512_mask_storeu_epi32(&fidx[i+8], m2,
+          _mm512_castsi256_si512(filt2));
+      _mm512_mask_storeu_epi32(&didx[i], m1, _mm512_castsi256_si512(data1));
+      _mm512_mask_storeu_epi32(&didx[i+8], m2,
+          _mm512_castsi256_si512(data2));
+    }
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline void polyphaseLookup(double const * const phases, const int len,
+      const double bankStart, const int nfilters, const int scale,
+      int * const fidx, int * const didx)
+  {
+    // as the AVX512 version, with 8 phases per pass in 2 registers of 4
+    // doubles, whose indices polyIdxAvx2 converts to 4 ints each
+    const __m256d start = _mm256_set1_pd(bankStart);
+    const __m256d nfiltReg = _mm256_set1_pd(nfilters);
+    const __m256d scaleReg = _mm256_set1_pd(scale);
+    __m128i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 phases
+    {
+      polyIdxAvx2(_mm256_sub_pd(_mm256_loadu_pd(&phases[i]), start), nfiltReg,
+          scaleReg, filt1, data1);
+      polyIdxAvx2(_mm256_sub_pd(_mm256_loadu_pd(&phases[i+4]), start), nfiltReg,
+          scaleReg, filt2, data2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i]), filt1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i+4]), filt2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i]), data1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i+4]), data2);
+    }
+    // the last 1-7 phases: masks[2*k] selects k doubles (64-bit lanes) and
+    // the low half of masks[k] k ints, and a zero mask reads and writes
+    // nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i ld1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i ld2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      const __m128i st1 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::min(n, 4)]));
+      const __m128i st2 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::max(n-4, 0)]));
+      polyIdxAvx2(_mm256_sub_pd(_mm256_maskload_pd(&phases[i], ld1), start),
+          nfiltReg, scaleReg, filt1, data1);
+      polyIdxAvx2(_mm256_sub_pd(_mm256_maskload_pd(&phases[i+4], ld2), start),
+          nfiltReg, scaleReg, filt2, data2);
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i]), st1,
+          _mm_castsi128_ps(filt1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i+4]), st2,
+          _mm_castsi128_ps(filt2));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i]), st1,
+          _mm_castsi128_ps(data1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i+4]), st2,
+          _mm_castsi128_ps(data2));
+    }
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline void polyphaseLookup(double const * const phases, const int len,
+      const double bankStart, const int nfilters, const int scale,
+      int * const fidx, int * const didx)
+  {
+    // as the AVX2 version, with polyIdxAvx (no FMA)
+    const __m256d start = _mm256_set1_pd(bankStart);
+    const __m256d nfiltReg = _mm256_set1_pd(nfilters);
+    const __m256d scaleReg = _mm256_set1_pd(scale);
+    __m128i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 phases
+    {
+      polyIdxAvx(_mm256_sub_pd(_mm256_loadu_pd(&phases[i]), start), nfiltReg,
+          scaleReg, filt1, data1);
+      polyIdxAvx(_mm256_sub_pd(_mm256_loadu_pd(&phases[i+4]), start), nfiltReg,
+          scaleReg, filt2, data2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i]), filt1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i+4]), filt2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i]), data1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i+4]), data2);
+    }
+    // the last 1-7 phases (see the AVX2 version)
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m256i ld1 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(n, 4)<<1]));
+      const __m256i ld2 = _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::max(n-4, 0)<<1]));
+      const __m128i st1 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::min(n, 4)]));
+      const __m128i st2 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::max(n-4, 0)]));
+      polyIdxAvx(_mm256_sub_pd(_mm256_maskload_pd(&phases[i], ld1), start),
+          nfiltReg, scaleReg, filt1, data1);
+      polyIdxAvx(_mm256_sub_pd(_mm256_maskload_pd(&phases[i+4], ld2), start),
+          nfiltReg, scaleReg, filt2, data2);
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i]), st1,
+          _mm_castsi128_ps(filt1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i+4]), st2,
+          _mm_castsi128_ps(filt2));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i]), st1,
+          _mm_castsi128_ps(data1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i+4]), st2,
+          _mm_castsi128_ps(data2));
+    }
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline void polyphaseLookup(double const * const phases, const int len,
+      const double bankStart, const int nfilters, const int scale,
+      int * const fidx, int * const didx)
+  {
+    double whole, frac;
+    int filt, adj;
+    for(int i=0; i<len; ++i)
+    {
+      // adjust phase for first filter in bank and convert to range [0:1]
+      frac = phases[i]-bankStart;
+      whole = floor(frac);  // whole sample offset
+      frac -= whole; // fractional offset in filter bank in range [0:1]
+      // lookup nearest filter
+      filt = int(round(frac*nfilters));
+      // if index equal to nfilters, wrap back around to 0 and advance the
+      // whole sample offset by 1 sample (compute adjustment)
+      adj = std::max(filt-nfilters+1, 0);  // 1 if filt==nfilters, 0 otherwise
+      fidx[i] = (filt-adj*nfilters)*scale; // convert to starting index in bank
+      didx[i] = int(whole)+adj;
+    }
+  }
+
+  // filter index lookup from a set of uniformly distributed phases
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline double polyphaseLookup(const double phStart, const double phIncr,
+      const int len, const double bankStart, const int nfilters,
+      const int scale, int * const fidx, int * const didx)
+  {
+    if(len<=0) return phStart; // no phases: the next one is phStart
+    // as the version with a buffer of phases, with the phases computed from
+    // their indices, relative to the first filter: phStart-bankStart plus
+    // i*phIncr with one FMA, i as a double counted up by 16 for each pass
+    // rather than converted from i (as in fmmod)
+    const __m512d start = _mm512_set1_pd(phStart-bankStart);
+    const __m512d incr = _mm512_set1_pd(phIncr);
+    const __m512d nfiltReg = _mm512_set1_pd(nfilters);
+    const __m512d scaleReg = _mm512_set1_pd(scale);
+    const __m512d step = _mm512_set1_pd(16.0);
+    __m512d idx1 = _mm512_setr_pd(0, 1, 2, 3, 4, 5, 6, 7);
+    __m512d idx2 = _mm512_setr_pd(8, 9, 10, 11, 12, 13, 14, 15);
+    __m256i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-15; i+=16) // process 16 phases
+    {
+      polyIdx512(_mm512_fmadd_pd(idx1, incr, start), nfiltReg, scaleReg,
+          filt1, data1);
+      polyIdx512(_mm512_fmadd_pd(idx2, incr, start), nfiltReg, scaleReg,
+          filt2, data2);
+      idx1 = _mm512_add_pd(idx1, step);
+      idx2 = _mm512_add_pd(idx2, step);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&fidx[i]), filt1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&fidx[i+8]), filt2);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&didx[i]), data1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(&didx[i+8]), data2);
+    }
+    // the last 1-15 phases, with masked stores (see the version with a
+    // buffer of phases)
+    if(i<len)
+    {
+      const __mmask16 m1 = mask16(std::min(len-i, 8));
+      const __mmask16 m2 = mask16(std::max(len-i-8, 0));
+      polyIdx512(_mm512_fmadd_pd(idx1, incr, start), nfiltReg, scaleReg,
+          filt1, data1);
+      polyIdx512(_mm512_fmadd_pd(idx2, incr, start), nfiltReg, scaleReg,
+          filt2, data2);
+      _mm512_mask_storeu_epi32(&fidx[i], m1, _mm512_castsi256_si512(filt1));
+      _mm512_mask_storeu_epi32(&fidx[i+8], m2,
+          _mm512_castsi256_si512(filt2));
+      _mm512_mask_storeu_epi32(&didx[i], m1, _mm512_castsi256_si512(data1));
+      _mm512_mask_storeu_epi32(&didx[i+8], m2,
+          _mm512_castsi256_si512(data2));
+    }
+    return phStart+len*phIncr; // phase of the next sample, for the next call
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2 
+  __attribute__((__target__("avx2,fma")))
+  inline double polyphaseLookup(const double phStart, const double phIncr,
+      const int len, const double bankStart, const int nfilters,
+      const int scale, int * const fidx, int * const didx)
+  {
+    if(len<=0) return phStart; // no phases: the next one is phStart
+    // as the AVX512 version, with 8 phases per pass in 2 registers of 4
+    // doubles
+    const __m256d start = _mm256_set1_pd(phStart-bankStart);
+    const __m256d incr = _mm256_set1_pd(phIncr);
+    const __m256d nfiltReg = _mm256_set1_pd(nfilters);
+    const __m256d scaleReg = _mm256_set1_pd(scale);
+    const __m256d step = _mm256_set1_pd(8.0);
+    __m256d idx1 = _mm256_setr_pd(0, 1, 2, 3);
+    __m256d idx2 = _mm256_setr_pd(4, 5, 6, 7);
+    __m128i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 phases
+    {
+      polyIdxAvx2(_mm256_fmadd_pd(idx1, incr, start), nfiltReg, scaleReg,
+          filt1, data1);
+      polyIdxAvx2(_mm256_fmadd_pd(idx2, incr, start), nfiltReg, scaleReg,
+          filt2, data2);
+      idx1 = _mm256_add_pd(idx1, step);
+      idx2 = _mm256_add_pd(idx2, step);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i]), filt1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i+4]), filt2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i]), data1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i+4]), data2);
+    }
+    // the last 1-7 phases: the low half of masks[k] selects k ints, and a
+    // zero mask writes nothing
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m128i st1 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::min(n, 4)]));
+      const __m128i st2 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::max(n-4, 0)]));
+      polyIdxAvx2(_mm256_fmadd_pd(idx1, incr, start), nfiltReg, scaleReg,
+          filt1, data1);
+      polyIdxAvx2(_mm256_fmadd_pd(idx2, incr, start), nfiltReg, scaleReg,
+          filt2, data2);
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i]), st1,
+          _mm_castsi128_ps(filt1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i+4]), st2,
+          _mm_castsi128_ps(filt2));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i]), st1,
+          _mm_castsi128_ps(data1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i+4]), st2,
+          _mm_castsi128_ps(data2));
+    }
+    return phStart+len*phIncr; // phase of the next sample, for the next call
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline double polyphaseLookup(const double phStart, const double phIncr,
+      const int len, const double bankStart, const int nfilters,
+      const int scale, int * const fidx, int * const didx)
+  {
+    if(len<=0) return phStart; // no phases: the next one is phStart
+    // as the AVX2 version, with a multiply and an add in place of the
+    // FMA (and polyIdxAvx)
+    const __m256d start = _mm256_set1_pd(phStart-bankStart);
+    const __m256d incr = _mm256_set1_pd(phIncr);
+    const __m256d nfiltReg = _mm256_set1_pd(nfilters);
+    const __m256d scaleReg = _mm256_set1_pd(scale);
+    const __m256d step = _mm256_set1_pd(8.0);
+    __m256d idx1 = _mm256_setr_pd(0, 1, 2, 3);
+    __m256d idx2 = _mm256_setr_pd(4, 5, 6, 7);
+    __m128i filt1, filt2, data1, data2;
+    int i = 0;
+    for(; i<len-7; i+=8) // process 8 phases
+    {
+      polyIdxAvx(_mm256_add_pd(_mm256_mul_pd(idx1, incr), start), nfiltReg,
+          scaleReg, filt1, data1);
+      polyIdxAvx(_mm256_add_pd(_mm256_mul_pd(idx2, incr), start), nfiltReg,
+          scaleReg, filt2, data2);
+      idx1 = _mm256_add_pd(idx1, step);
+      idx2 = _mm256_add_pd(idx2, step);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i]), filt1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&fidx[i+4]), filt2);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i]), data1);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(&didx[i+4]), data2);
+    }
+    // the last 1-7 phases (see the AVX2 version)
+    if(i<len)
+    {
+      const int n = len-i;
+      const __m128i st1 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::min(n, 4)]));
+      const __m128i st2 = _mm_load_si128(reinterpret_cast<__m128i const *>(
+          masks[std::max(n-4, 0)]));
+      polyIdxAvx(_mm256_add_pd(_mm256_mul_pd(idx1, incr), start), nfiltReg,
+          scaleReg, filt1, data1);
+      polyIdxAvx(_mm256_add_pd(_mm256_mul_pd(idx2, incr), start), nfiltReg,
+          scaleReg, filt2, data2);
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i]), st1,
+          _mm_castsi128_ps(filt1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&fidx[i+4]), st2,
+          _mm_castsi128_ps(filt2));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i]), st1,
+          _mm_castsi128_ps(data1));
+      _mm_maskstore_ps(reinterpret_cast<float *>(&didx[i+4]), st2,
+          _mm_castsi128_ps(data2));
+    }
+    return phStart+len*phIncr; // phase of the next sample, for the next call
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline double polyphaseLookup(const double phStart, const double phIncr,
+      const int len, const double bankStart, const int nfilters,
+      const int scale, int * const fidx, int * const didx)
+  {
+    if(len<=0) return phStart; // no phases: the next one is phStart
+    double whole, frac;
+    int filt, adj;
+    // each phase is computed from i (without the rounding that adding
+    // phIncr each time builds up), relative to the first filter in the bank
+    const double ph0 = phStart-bankStart;
+    for(int i=0; i<len; ++i)
+    {
+      // adjust phase for first filter in bank and convert to range [0:1]
+      frac = ph0+i*phIncr;
+      whole = floor(frac);  // whole sample offset
+      frac -= whole; // fractional offset in filter bank in range [0:1]
+      // lookup nearest filter
+      filt = int(round(frac*nfilters));
+      // if index equal to nfilters, wrap back around to 0 and advance the
+      // whole sample offset by 1 sample (compute adjustment)
+      adj = std::max(filt-nfilters+1, 0);  // 1 if filt==nfilters, 0 otherwise
+      fidx[i] = (filt-adj*nfilters)*scale; // convert to starting index in bank
+      didx[i] = int(whole)+adj;
+    }
+    return phStart+len*phIncr; // phase of the next sample, for the next call
   }
 
 } // namespace EVM

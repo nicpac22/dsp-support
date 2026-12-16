@@ -1557,6 +1557,283 @@ static void checkDynFilter(const char* name, FEVM runEvm)
 }
 
 //==============================================================================
+// Polyphase filter bank lookup driver (polyphaseLookup)
+//
+// Filter k of a bank of nfilters filters interpolates phase
+// bankStart + k/nfilters cycles, and each phase p must be matched to the
+// nearest one.  With x = (p - bankStart)*nfilters in long double, the global
+// filter index didx*nfilters + fidx/scale must be round(x), a tie rounded up,
+// and fidx must be a multiple of scale with 0 <= fidx/scale < nfilters.
+// Where x is within the rounding error of the double computation of a tie,
+// either neighbour is accepted, except for the dyadic phases (multiples of
+// 1/16 cycle, with a dyadic bankStart and phase increment): every step is
+// exact for them, so their ties, which are common, must round up on every
+// path.  The phases are random in [-100, 100) cycles (with -1e-20, -0,
+// 1-2^-53, -2^-53 and 1e-300 mixed in: a tiny negative phase gives a fraction
+// of 1 after the whole samples are removed, which must wrap to filter 0 of
+// the next sample), near +-1e6 cycles, and dyadic in [-40, 40).  Each bank
+// runs at every length, with a scale of 1 and of 37.  The version with a
+// buffer of phases also runs with fidx and with didx on top of the input (the
+// indices are written over the front of the doubles) and, on unix-like
+// systems, with the input ending right before an inaccessible page.  The
+// version with a phase increment must return phStart + len*phIncr (within
+// 2^-51 of |phStart| + |len*phIncr|), and exactly phStart for len <= 0.
+// Nothing may be written past [len-1], and len <= 0 must be a no-op.
+//==============================================================================
+struct PolyBank { int nfilters; double bankStart; };
+static const PolyBank POLY_BANKS[] = {{1, 0.0}, {2, -0.5}, {3, 0.3},
+    {5, -2.75}, {8, -0.5}, {12, 0.0}, {64, -0.5}, {1000, 0.3}};
+static const int POLY_SENT = -2147483000; // never a valid result here
+#if defined(__unix__)
+static const int POLY_MODES = 4; // out of place, fidx/didx in place, guard
+#else
+static const int POLY_MODES = 3;
+#endif
+
+static bool isDyadic16(const double v)
+{
+  return std::ldexp(v, 4) == std::floor(std::ldexp(v, 4));
+}
+
+// checks one pair of outputs, returns false if wrong; want is the expected
+// global filter index (round(x), ties up)
+static bool polyCheckOne(const long double x, const long double tol,
+                         const bool exact, const int nf, const int scale,
+                         const int fi, const int di, long long& want,
+                         long& ties)
+{
+  const long double lo = std::floor(x);
+  want = static_cast<long long>(std::floor(x + 0.5L));
+  if(x - lo == 0.5L) ++ties;
+  if(fi % scale != 0) return false;
+  const long long k = fi/scale;
+  if(k < 0 || k >= nf) return false;
+  const long long g = static_cast<long long>(di)*nf + k;
+  if(g == want) return true;
+  if(exact || std::fabs(x - (lo + 0.5L)) > tol) return false;
+  return g == static_cast<long long>(lo) || g == static_cast<long long>(lo)+1;
+}
+
+static void polyReport(const char* name, const bool pass, const long compared,
+                       const long ties, const int nbad, const int nstray,
+                       const int nfault, const int nret, const int nshown)
+{
+  printf("  %-34s %s  [%ld values, %ld exact ties", name,
+         pass ? "PASS" : "FAIL", compared, ties);
+  if(nbad)   printf(", %d wrong", nbad);
+  if(nstray) printf(", %d past end", nstray);
+  if(nfault) printf(", %d read past end", nfault);
+  if(nret)   printf(", %d wrong return values", nret);
+  printf("]\n");
+  if(nbad + nstray + nfault + nret > nshown)
+    printf("      ... %d further problems not shown\n",
+           nbad + nstray + nfault + nret - nshown);
+}
+
+static void checkPolyLookup()
+{
+  ++gTests;
+  const char* const modeName[] = {"", " (fidx on the input)",
+      " (didx on the input)", " (input ends at a guard page)"};
+  const char* const setName[] = {"random", "near +-1e6", "dyadic"};
+  std::mt19937 r(gRng());
+  std::vector<double> sets[3];
+  for(auto& s : sets) s.resize(MAXLEN);
+  std::uniform_real_distribution<double> u(-100.0, 100.0), f(0.0, 1000.0);
+  std::uniform_int_distribution<int> m(-640, 639);
+  for(int k=0; k<MAXLEN; ++k)
+  {
+    sets[0][k] = u(r);
+    sets[1][k] = ((k & 1) ? -1.0 : 1.0)*(1.0e6 + f(r));
+    sets[2][k] = m(r)/16.0;
+  }
+  const double edge[] = {-1.0e-20, -0.0, 1.0 - std::ldexp(1.0, -53),
+                         -std::ldexp(1.0, -53), 1.0e-300};
+  for(int e=0; e<5; ++e) for(int k=e; k<MAXLEN; k+=37) sets[0][k] = edge[e];
+#if defined(__unix__)
+  GuardedBuf guard(2*MAXLEN);
+#endif
+  long compared = 0, ties = 0;
+  int  nbad = 0, nshown = 0, nstray = 0, nfault = 0;
+  for(const PolyBank& bank : POLY_BANKS)
+  for(int set=0; set<3; ++set)
+  for(int scale : {1, 37})
+  for(size_t li=0; li<gLengths.size(); ++li)
+  for(int mode=0; mode<POLY_MODES; ++mode)
+  {
+    const int len = gLengths[li], valid = (len > 0) ? len : 0;
+    const int nf = bank.nfilters;
+    const double bs = bank.bankStart;
+    const bool exact = (set == 2) && isDyadic16(bs);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> in(valid + GUARD, nan);
+    std::copy(sets[set].begin(), sets[set].begin()+valid, in.begin());
+    const std::vector<double> orig(in);
+    std::vector<int> fo(valid + GUARD, POLY_SENT), dout(valid + GUARD,
+        POLY_SENT);
+    int* const pin = reinterpret_cast<int*>(in.data());
+    if(mode == 3)
+    {
+#if defined(__unix__)
+      double* const gi = reinterpret_cast<double*>(guard.end) - valid;
+      std::copy(in.begin(), in.begin()+valid, gi);
+      if(filtRunGuarded([&]{ EVM::polyphaseLookup(gi, len, bs, nf, scale,
+                                                  fo.data(), dout.data()); }))
+      {
+        ++nfault;
+        if(nshown < MAX_REPORT)
+        {
+          ++nshown;
+          printf("      nfilters=%d bankStart=%g %s len=%d READ PAST THE "
+                 "END%s\n", nf, bs, setName[set], len, modeName[mode]);
+        }
+        continue;
+      }
+#endif
+    }
+    else EVM::polyphaseLookup(in.data(), len, bs, nf, scale,
+        (mode == 1) ? pin : fo.data(), (mode == 2) ? pin : dout.data());
+    // in place, the indices are the ints at the front of the input buffer
+    if(mode == 1) std::memcpy(fo.data(), in.data(), valid*sizeof(int));
+    if(mode == 2) std::memcpy(dout.data(), in.data(), valid*sizeof(int));
+    for(int i=0; i<valid; ++i)
+    {
+      const long double x = (static_cast<long double>(sets[set][i]) - bs)*nf;
+      const long double tol = 4.0L*nf*std::ldexp(1.0L, -53)*
+          (std::fabs(sets[set][i]) + std::fabs(bs) + 2.0);
+      long long want;
+      ++compared;
+      if(polyCheckOne(x, tol, exact, nf, scale, fo[i], dout[i], want, ties))
+        continue;
+      ++nbad;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      nfilters=%d bankStart=%g scale=%d %s len=%d in[%d]=%.17g"
+               " fidx=%d didx=%d, want filter %lld of the bank (fidx=%lld "
+               "didx=%lld)%s\n", nf, bs, scale, setName[set], len, i,
+               sets[set][i], fo[i], dout[i], want,
+               ((want % nf + nf) % nf)*scale,
+               (want - (want % nf + nf) % nf)/nf, modeName[mode]);
+      }
+    }
+    // everything past [len-1]: the sentinel, or in place the input
+    bool stray = false;
+    if(mode == 1 || mode == 2)
+    {
+      const unsigned char* a = reinterpret_cast<const unsigned char*>(
+          in.data()) + valid*sizeof(int);
+      const unsigned char* b = reinterpret_cast<const unsigned char*>(
+          orig.data()) + valid*sizeof(int);
+      stray = std::memcmp(a, b, in.size()*sizeof(double)
+                          - valid*sizeof(int)) != 0;
+    }
+    for(int k=valid; k<valid+GUARD; ++k)
+      if((mode != 1 && fo[k] != POLY_SENT) || (mode != 2 &&
+          dout[k] != POLY_SENT)) stray = true;
+    if(stray)
+    {
+      ++nstray;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      nfilters=%d bankStart=%g %s len=%d WROTE PAST END%s\n",
+               nf, bs, setName[set], len, modeName[mode]);
+      }
+    }
+  }
+  const bool pass = (nbad == 0 && nstray == 0 && nfault == 0);
+  if(!pass) ++gFailed;
+  polyReport("polyphaseLookup(phase buffer)", pass, compared, ties, nbad,
+             nstray, nfault, 0, nshown);
+}
+
+static void checkPolyLookupIncr()
+{
+  ++gTests;
+  struct Ramp { double phStart, phIncr; };
+  // the last 4 are dyadic
+  const Ramp ramps[] = {{-37.21, 1.0884353741496598}, {12.5, -0.7316},
+      {0.37, 0.01234567}, {-3.3, 7.3}, {1.0e6 + 0.37, 0.97},
+      {-1.0e6 - 0.123, -1.0000001}, {-3.25, 0.0625}, {0.5, 0.1875},
+      {7.0, -0.15625}, {-0.75, 1.25}};
+  const int nramps = sizeof(ramps)/sizeof(ramps[0]);
+  long compared = 0, ties = 0;
+  int  nbad = 0, nshown = 0, nstray = 0, nret = 0;
+  for(const PolyBank& bank : POLY_BANKS)
+  for(int ri=0; ri<nramps; ++ri)
+  for(int scale : {1, 37})
+  for(size_t li=0; li<gLengths.size(); ++li)
+  {
+    const int len = gLengths[li], valid = (len > 0) ? len : 0;
+    const int nf = bank.nfilters;
+    const double bs = bank.bankStart;
+    const double ph0 = ramps[ri].phStart, inc = ramps[ri].phIncr;
+    const bool exact = (ri >= nramps-4) && isDyadic16(bs);
+    std::vector<int> fo(valid + GUARD, POLY_SENT), dout(valid + GUARD,
+        POLY_SENT);
+    const double ret = EVM::polyphaseLookup(ph0, inc, len, bs, nf, scale,
+                                            fo.data(), dout.data());
+    for(int i=0; i<valid; ++i)
+    {
+      const long double p = static_cast<long double>(ph0) +
+          static_cast<long double>(i)*inc;
+      const long double x = (p - bs)*nf;
+      const long double tol = 4.0L*nf*std::ldexp(1.0L, -53)*
+          (std::fabs(ph0) + std::fabs(bs) + std::fabs(i*inc) + 2.0);
+      long long want;
+      ++compared;
+      if(polyCheckOne(x, tol, exact, nf, scale, fo[i], dout[i], want, ties))
+        continue;
+      ++nbad;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      nfilters=%d bankStart=%g scale=%d phStart=%.17g "
+               "phIncr=%.17g len=%d [%d] fidx=%d didx=%d, want filter %lld "
+               "of the bank (fidx=%lld didx=%lld)\n", nf, bs, scale, ph0,
+               inc, len, i, fo[i], dout[i], want,
+               ((want % nf + nf) % nf)*scale,
+               (want - (want % nf + nf) % nf)/nf);
+      }
+    }
+    // the return value: the phase of the sample after the last one
+    const long double wantRet = (len > 0) ? static_cast<long double>(ph0) +
+        static_cast<long double>(len)*inc : ph0;
+    const bool retOk = (len > 0) ? std::fabs(ret - wantRet) <=
+        std::ldexp(1.0L, -51)*(std::fabs(ph0) + std::fabs(len*inc))
+        : ret == ph0;
+    if(!retOk)
+    {
+      ++nret;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      phStart=%.17g phIncr=%.17g len=%d returned %.17g, want "
+               "%.17Lg\n", ph0, inc, len, ret, wantRet);
+      }
+    }
+    bool stray = false;
+    for(int k=valid; k<valid+GUARD; ++k)
+      if(fo[k] != POLY_SENT || dout[k] != POLY_SENT) stray = true;
+    if(stray)
+    {
+      ++nstray;
+      if(nshown < MAX_REPORT)
+      {
+        ++nshown;
+        printf("      nfilters=%d bankStart=%g phStart=%.17g phIncr=%.17g "
+               "len=%d WROTE PAST END\n", nf, bs, ph0, inc, len);
+      }
+    }
+  }
+  const bool pass = (nbad == 0 && nstray == 0 && nret == 0);
+  if(!pass) ++gFailed;
+  polyReport("polyphaseLookup(phase ramp)", pass, compared, ties, nbad,
+             nstray, 0, nret, nshown);
+}
+
+//==============================================================================
 // Two-output test driver (minMax of two buffers)
 //
 //   runEvm(a, b, len, o1, o2)  calls the EVM function under test
@@ -4974,6 +5251,10 @@ int main(int argc, char** argv)
     [](const float* a, const int* x, int n, const complex<float>* f,
        const int* fx, int fl, complex<float>* o)
       { EVM::dynamicFilter(a, x, n, f, fx, fl, o); });
+
+  printf("\npolyphaseLookup  (nearest filter in a polyphase filter bank)\n");
+  checkPolyLookup();
+  checkPolyLookupIncr();
 
   printf("\ndotpMagSq / dotpcMagSq  (magnitude squared of the dot-product)\n");
   checkDotMagSq("dotpMagSq(complex,complex)", Ac, Bc,
