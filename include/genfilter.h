@@ -119,16 +119,16 @@ namespace GenFilter
   // computed directly as a sinc then windowed
   //    taps = impulse response length in samples
   //    cutoff = LPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    GenFilter::createLPF = filter delay in seconds
   template <typename T>
-  inline double createLPF(int taps, double cutoff, double xdelta,
+  inline double createLPF(int taps, double cutoff, double sampInterval,
       WinType win, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff > 1/(2*xdelta) || cutoff < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff > 1/(2*sampInterval) || cutoff < 0)
     {
       throw std::logic_error("[GenFilter::createLPF] Invalid cutoff frequency "
           "specified");
@@ -142,10 +142,10 @@ namespace GenFilter
     // compute the windowed sinc
     for(int i=0; i<taps; ++i)
     {
-      tTs = (i-delay)*xdelta*2*cutoff;
+      tTs = (i-delay)*sampInterval*2*cutoff;
       if(tTs == 0)  // center tap (t=0)
       {
-        filtOut[i] = (2*cutoff*xdelta)*vwin[i]; // BW/Fs
+        filtOut[i] = (2*cutoff*sampInterval)*vwin[i]; // BW/Fs
       }
       else // all other taps
       {
@@ -153,7 +153,7 @@ namespace GenFilter
         filtOut[i] = sin(M_PI*tTs)/(M_PI*(i-delay))*vwin[i];
       }
     }
-    return delay*xdelta;
+    return delay*sampInterval;
   }
   
   // generate a Lowpass filter with complex-valued taps
@@ -162,17 +162,17 @@ namespace GenFilter
   // in a complex buffer with imaginary part of each element set to 0
   //    taps = impulse response length in samples
   //    cutoff = LPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    GenFilter::createLPF = filter delay in seconds
   template <typename T>
-  inline double createLPF(int taps, double cutoff, double xdelta,
+  inline double createLPF(int taps, double cutoff, double sampInterval,
       WinType win, vector<complex<float>,T> &filtOut)
   {
     // generate a real valued filter, then set imaginary part of each tap to 0
     vector<float> reTaps;
-    double delay = createLPF(taps,cutoff,xdelta,win,reTaps);
+    double delay = createLPF(taps,cutoff,sampInterval,win,reTaps);
     filtOut.resize(reTaps.size());
     for(unsigned int i=0; i<reTaps.size(); ++i)
     {
@@ -188,28 +188,28 @@ namespace GenFilter
   //    taps = impulse response length in samples
   //    cutoff1 = 1st BPF cutoff frequency in Hz
   //    cutoff2 = 2nd BPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    GenFilter::createBPF = filter delay in seconds
   template <typename T>
   inline double createBPF(int taps, double cutoff1, double cutoff2,
-      double xdelta, WinType win, vector<float,T> &filtOut)
+      double sampInterval, WinType win, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 || cutoff1 < 0)
     {
       throw std::logic_error("[GenFilter::createBPF] Invalid cutoff frequency "
           "specified");
     }
     // setup filter parameters, LPF cutoff will be 1/2 BPF bandwidth
-    double delay = createLPF(taps,(cutoff2-cutoff1)/2,xdelta,win,filtOut);
+    double delay = createLPF(taps,(cutoff2-cutoff1)/2,sampInterval,win,filtOut);
     // modulate filter to desired CF with cos so center of passband has phase=0
     double phase = 0;
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     // to maintain proper delay, need to make t=0 modulated with cos(0),
-    // fmod(delay,xdelta) should work but was not giving the right answer
+    // fmod(delay,sampInterval) should work but was not giving the right answer
     // when compiled with certain optimization flags, so instead a direct
     // even/odd filter tap check is used.  Also have to set start using
     // integer math in a branch rather than ceil or floor as aggressive compiler
@@ -249,36 +249,38 @@ namespace GenFilter
   //    taps = impulse response length in samples
   //    cutoff1 = 1st BPF cutoff frequency in Hz
   //    cutoff2 = 2nd BPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    singleSided = whether to create a single sided frequency response
   //    GenFilter::createBPF = filter delay in seconds
   template <typename T>
   inline double createBPF(int taps, double cutoff1, double cutoff2,
-      double xdelta, WinType win, vector<complex<float>,T> &filtOut,
+      double sampInterval, WinType win, vector<complex<float>,T> &filtOut,
       bool singleSided=true)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < -1/(2*xdelta))
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 ||
+        cutoff1 < -1/(2*sampInterval))
     {
       throw std::logic_error("[GenFilter::createBPF] Invalid cutoff frequency "
           "specified");
     }
     // setup filter parameters, LPF cutoff will be 1/2 BPF bandwidth
-    double delay = createLPF(taps, (cutoff2-cutoff1)/2, xdelta, win, filtOut);
+    double delay = createLPF(taps, (cutoff2-cutoff1)/2, sampInterval, win,
+        filtOut);
     // modulate filter to desired CF with complex exponential, center of
     // passband will have phase=0
     double phase = 0;
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     int start = taps/2;
     if(singleSided) // modulate with complex sinusoid
     {
       // to maintain proper delay, need to make t=0 modulated with cos(0),
-      // fmod(delay,xdelta) should work but was not giving the right answer
-      // when compiled with certain optimization flags, so instead a direct
-      // even/odd filter tap check is used.  Also have to set start using
+      // fmod(delay,sampInterval) should work but was not giving the right
+      // answer when compiled with certain optimization flags, so instead a
+      // direct even/odd filter tap check is used.  Also have to set start using
       // integer math in a branch rather than ceil/floor as aggressive compiler
       // optimizations like --no-prec-div may cause the ceil and floor methods
       // to return the wrong answer for certain odd values of taps (ex. 255)
@@ -308,9 +310,9 @@ namespace GenFilter
     else  // double sided, modulate with cosine
     {
       // to maintain proper delay, need to make t=0 modulated with cos(0),
-      // fmod(delay,xdelta) should work but was not giving the right answer
-      // when compiled with certain optimization flags, so instead a direct
-      // even/odd filter tap check is used.  Also have to set start using
+      // fmod(delay,sampInterval) should work but was not giving the right
+      // answer when compiled with certain optimization flags, so instead a
+      // direct even/odd filter tap check is used.  Also have to set start using
       // integer math in a branch rather than ceil/floor as aggressive compiler
       // optimizations like --no-prec-div may cause the ceil and floor methods
       // to return the wrong answer for certain odd values of taps (ex. 255)
@@ -354,34 +356,35 @@ namespace GenFilter
   // for a symmetric filter.
   //    taps = impulse response length in samples
   //    cutoff = HPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    GenFilter::createHPF = filter delay in seconds
   template <typename T>
-  inline double createHPF(int taps, double cutoff, double xdelta, WinType win,
-      vector<float,T> &filtOut)
+  inline double createHPF(int taps, double cutoff, double sampInterval,
+      WinType win, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff > 1/(2*xdelta) || cutoff < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff > 1/(2*sampInterval) || cutoff < 0)
     {
       throw std::logic_error("[GenFilter::createHPF] Invalid cutoff frequency "
           "specified");
     }
     // create prototype lowpass, reflect cutoff freq around Fs/4
-    double delay = createLPF(taps, 1.0/(2*xdelta)-cutoff, xdelta, win, filtOut);
+    double delay = createLPF(taps, 1.0/(2*sampInterval)-cutoff, sampInterval,
+        win, filtOut);
     // negate every other sample to shift up to Nyquist
     // to maintain proper delay, need to make t=0 modulated with
     // cos(0),sin(0)
     int start = taps/2+1;
     // manually set start with integer math (rather than using ceil or floor)
     // since use of the -no-prec-div compiler flag can cause inaccurate results
-    // for odd filter lengths and very low values of xdelta
+    // for odd filter lengths and very low values of sampInterval
     if(taps%2!=0) start = (taps-1)/2+1;
     for(int i=start; i<taps; i+=2) filtOut[i]= -filtOut[i];
-    // for odd length filters, floor(delay/xdelta) will be tap t=0 which
-    // should not be negated, for even length filters, floor(delay/xdelta) will
-    // be last tap before t=0, which we want to be negated
+    // for odd length filters, floor(delay/sampInterval) will be tap t=0 which
+    // should not be negated, for even length filters, floor(delay/sampInterval)
+    // will be last tap before t=0, which we want to be negated
     start = (taps/2)-1;
     if(taps%2!=0) start = (taps-1)/2-1;
     for(int i=start; i>=0; i-=2) filtOut[i]= -filtOut[i];
@@ -394,16 +397,16 @@ namespace GenFilter
   // in a complex buffer with imaginary part of each element set to 0
   //    taps = impulse response length in samples
   //    cutoff = HPF cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    win = window to apply to impulse response
   //    filtOut = filter impulse response
   //    GenFilter::createHPF = filter delay in seconds
   template <typename T>
-  inline double createHPF(int taps, double cutoff, double xdelta,
+  inline double createHPF(int taps, double cutoff, double sampInterval,
       WinType win, vector<complex<float>,T> &filtOut)
   {
     vector<float> reTaps;
-    double delay = createHPF(taps,cutoff,xdelta,win,reTaps);
+    double delay = createHPF(taps,cutoff,sampInterval,win,reTaps);
     filtOut.resize(reTaps.size());
     for(unsigned int i=0; i<reTaps.size(); ++i)
     {
@@ -415,20 +418,20 @@ namespace GenFilter
   
   // generate a lowpass square root raised cosine pulse shaping filter with
   // real-value taps, the time variable t/Ts from the SRRC equation is
-  // equivalent to current tap*xdelta*2*cutoff
+  // equivalent to current tap*sampInterval*2*cutoff
   //    taps = impulse response length in samples
   //    cutoff = 1/2 the 3dB bandwidth of the SRRC (1/2 baudrate of signal to
   //             be pulse shaped)
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    GenFilter::createLSRRC = filter delay in seconds
   template <typename T>
-  inline double createLSRRC(int taps, double cutoff, double xdelta, double beta,
-      vector<float,T> &filtOut)
+  inline double createLSRRC(int taps, double cutoff, double sampInterval,
+      double beta, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff > 1/(2*xdelta) || cutoff < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff > 1/(2*sampInterval) || cutoff < 0)
     {
       throw std::logic_error("[GenFilter::createLSRRC] Invalid cutoff frequency"
           " specified");
@@ -452,7 +455,7 @@ namespace GenFilter
     // compute SRRC taps, avoiding divide by 0
     for(int i=0; i<taps; ++i)
     {
-      tTs = (i-delay)*xdelta*2*cutoff;
+      tTs = (i-delay)*sampInterval*2*cutoff;
       if(tTs == 0)  // center tap (t=0)
       {
         filtOut[i] = 1-beta+4*beta/M_PI;
@@ -469,7 +472,7 @@ namespace GenFilter
             (M_PI*tTs*(1-(16*beta*beta*tTs*tTs)));
       }
     }
-    return delay*xdelta;  // convert from sample to seconds
+    return delay*sampInterval;  // convert from sample to seconds
   }
   
   // generate a lowpass square root raised cosine pulse shaping filter with
@@ -480,17 +483,17 @@ namespace GenFilter
   //    taps = impulse response length in samples
   //    cutoff = 1/2 the 3dB bandwidth of the SRRC (1/2 baudrate of signal to
   //             be pulse shaped)
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    GenFilter::createLSRRC = filter delay in seconds
   template <typename T>
-  inline double createLSRRC(int taps, double cutoff, double xdelta, double beta,
-      vector<complex<float>,T> &filtOut)
+  inline double createLSRRC(int taps, double cutoff, double sampInterval,
+      double beta, vector<complex<float>,T> &filtOut)
   {
     // generate a real valued filter, then set imaginary part of each tap to 0
     vector<float> reTaps;
-    double delay = createLSRRC(taps,cutoff,xdelta,beta,reTaps);
+    double delay = createLSRRC(taps,cutoff,sampInterval,beta,reTaps);
     filtOut.resize(reTaps.size());
     for(unsigned int i=0; i<reTaps.size(); ++i)
     {
@@ -502,23 +505,23 @@ namespace GenFilter
   
   // generate a bandpass square root raised cosine pulse shaping filter with
   // real-value taps, the time variable t/Ts from the SRRC equation is
-  // equivalent to current tap*xdelta*(cutoff2-cutoff1), this filter is
+  // equivalent to current tap*sampInterval*(cutoff2-cutoff1), this filter is
   // generated by creating a prototype lowpass SRRC and modulating it up
   // to the desired frequency with a cosine
   //    taps = impulse response length in samples
   //    cutoff1 = lower 3dB cutoff frequency in Hz
   //    cutoff2 = upper 3dB cutoff frequency in Hz, cutoff2-cutoff1 is the
   //        baudrate of the signal to be pulse shaped
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    GenFilter::createBSRRC = filter delay in seconds
   template <typename T>
   inline double createBSRRC(int taps, double cutoff1, double cutoff2,
-      double xdelta, double beta, vector<float,T> &filtOut)
+      double sampInterval, double beta, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 || cutoff1 < 0)
     {
       throw std::logic_error("[GenFilter::createBSRRC] Invalid cutoff "
           "frequency specified");
@@ -530,13 +533,14 @@ namespace GenFilter
           "factor specified");
     }
     // setup filter parameters, LPF cutoff will be 1/2 BPF bandwidth
-    double delay = createLSRRC(taps,(cutoff2-cutoff1)/2,xdelta,beta,filtOut);
+    double delay = createLSRRC(taps,(cutoff2-cutoff1)/2,sampInterval,beta,
+        filtOut);
     // modulate filter to desired CF with cos so center of passband has phase=0
     double phase = 0;
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     // to maintain proper delay, need to make t=0 modulated with cos(0),
-    // fmod(delay,xdelta) should work but was not giving the right answer
+    // fmod(delay,sampInterval) should work but was not giving the right answer
     // when compiled with certain optimization flags, so instead a direct
     // even/odd filter tap check is used.  Also have to set start using
     // integer math in a branch rather than ceil/floor as aggressive compiler
@@ -571,7 +575,7 @@ namespace GenFilter
   
   // generate a bandpass square root raised cosine pulse shaping filter with
   // complex-value taps, the time variable t/Ts from the SRRC equation is
-  // equivalent to current tap*xdelta*(cutoff2-cutoff1), this filter is
+  // equivalent to current tap*sampInterval*(cutoff2-cutoff1), this filter is
   // generated by creating a prototype lowpass SRRC and modulating it up
   // to the desired frequency with either a complex exponential (if
   // singleSided==true) or a cosine (if singleSided==false)
@@ -579,18 +583,19 @@ namespace GenFilter
   //    cutoff1 = lower 3dB cutoff frequency in Hz
   //    cutoff2 = upper 3dB cutoff frequency in Hz, cutoff2-cutoff1 is the
   //        baudrate of the signal to be pulse shaped
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    singleSided = whether to create a single sided frequency response
   //    GenFilter::createBSRRC = filter delay in seconds
   template <typename T>
   inline double createBSRRC(int taps, double cutoff1, double cutoff2,
-      double xdelta, double beta, vector<complex<float>,T> &filtOut,
+      double sampInterval, double beta, vector<complex<float>,T> &filtOut,
       bool singleSided=true)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < -1/(2*xdelta))
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 ||
+        cutoff1 < -1/(2*sampInterval))
     {
       throw std::logic_error("[GenFilter::createBSRRC] Invalid cutoff "
           "frequency specified");
@@ -602,18 +607,19 @@ namespace GenFilter
           "factor specified");
     }
     // setup filter parameters, LPF cutoff will be 1/2 BPF bandwidth
-    double delay = createLSRRC(taps,(cutoff2-cutoff1)/2,xdelta,beta,filtOut);
+    double delay = createLSRRC(taps,(cutoff2-cutoff1)/2,sampInterval,beta,
+        filtOut);
     // modulate filter to desired CF, center of passband will have phase=0
     double phase = 0;
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     int start = taps/2;
     if(singleSided) // modulate with complex sinusoid
     {
       // to maintain proper delay, need to make t=0 modulated with cos(0),
-      // fmod(delay,xdelta) should work but was not giving the right answer
-      // when compiled with certain optimization flags, so instead a direct
-      // even/odd filter tap check is used.  Also have to set start using
+      // fmod(delay,sampInterval) should work but was not giving the right
+      // answer when compiled with certain optimization flags, so instead a
+      // direct even/odd filter tap check is used.  Also have to set start using
       // integer math in a branch rather than ceil/floor as aggressive compiler
       // optimizations like --no-prec-div may cause the ceil and floor methods
       // to return the wrong answer for certain odd values of taps (ex. 255)
@@ -643,9 +649,9 @@ namespace GenFilter
     else  // double sided, modulate with cosine
     {
       // to maintain proper delay, need to make t=0 modulated with cos(0),
-      // fmod(delay,xdelta) should work but was not giving the right answer
-      // when compiled with certain optimization flags, so instead a direct
-      // even/odd filter tap check is used.  Also have to set start using
+      // fmod(delay,sampInterval) should work but was not giving the right
+      // answer when compiled with certain optimization flags, so instead a
+      // direct even/odd filter tap check is used.  Also have to set start using
       // integer math in a branch rather than ceil/floor as aggressive compiler
       // optimizations like --no-prec-div may cause the ceil and floor methods
       // to return the wrong answer for certain odd values of taps (ex. 255)
@@ -686,16 +692,16 @@ namespace GenFilter
   // its phase shifted by 90 degrees from that of an odd length filter.
   //    taps = impulse response length in samples
   //    cutoff = 3 dB cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    GenFilter::createHSRRC = filter delay in seconds
   template <typename T>
-  inline double createHSRRC(int taps, double cutoff, double xdelta, double beta,
-      vector<float,T> &filtOut)
+  inline double createHSRRC(int taps, double cutoff, double sampInterval,
+      double beta, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff > 1/(2*xdelta) || cutoff < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff > 1/(2*sampInterval) || cutoff < 0)
     {
       throw std::logic_error("[GenFilter::createHSRRC] Invalid cutoff "
           "frequency specified");
@@ -707,8 +713,8 @@ namespace GenFilter
           "factor specified");
     }
     // generate prototype lowpass SRRC, reflect cutoff freq around Fs/4
-    double delay = createLSRRC(taps, 1.0/(2*xdelta)-cutoff, xdelta, beta,
-        filtOut);
+    double delay = createLSRRC(taps, 1.0/(2*sampInterval)-cutoff,
+        sampInterval, beta, filtOut);
     // negate every other sample to shift up to Nyquist
     // to maintain proper delay, need to make t=0 modulated with
     // cos(0),sin(0)
@@ -719,9 +725,9 @@ namespace GenFilter
     int start = taps/2+1;
     if(taps%2!=0) start = (taps-1)/2+1;
     for(int i=start; i<taps; i+=2) filtOut[i]= -filtOut[i];
-    // for odd length filters, floor(delay/xdelta) will be tap t=0 which
-    // should not be negated, for even length filters, floor(delay/xdelta) will
-    // be last tap before t=0, which we want to be negated
+    // for odd length filters, floor(delay/sampInterval) will be tap t=0 which
+    // should not be negated, for even length filters, floor(delay/sampInterval)
+    // will be last tap before t=0, which we want to be negated
     start = (taps/2)-1;
     if(taps%2!=0) start = (taps-1)/2-1;
     for(int i=start; i>=0; i-=2) filtOut[i]= -filtOut[i];
@@ -735,17 +741,17 @@ namespace GenFilter
   // element set to 0
   //    taps = impulse response length in samples
   //    cutoff = 3 dB cutoff frequency in Hz
-  //    xdelta = filter sampling interval in seconds
+  //    sampInterval = filter sampling interval in seconds
   //    beta = SRRC rolloff factor
   //    filtOut = filter impulse response
   //    GenFilter::createHSRRC = filter delay in seconds
   template <typename T>
-  inline double createHSRRC(int taps, double cutoff, double xdelta, double beta,
-      vector<complex<float>,T> &filtOut)
+  inline double createHSRRC(int taps, double cutoff, double sampInterval,
+      double beta, vector<complex<float>,T> &filtOut)
   {
     // generate a real valued filter, then set imaginary part of each tap to 0
     vector<float> reTaps;
-    double delay = createHSRRC(taps,cutoff,xdelta,beta,reTaps);
+    double delay = createHSRRC(taps,cutoff,sampInterval,beta,reTaps);
     filtOut.resize(reTaps.size());
     for(unsigned int i=0; i<reTaps.size(); ++i)
     {
@@ -881,7 +887,7 @@ namespace GenFilter
   //    interpPhase = interpolation phase in cycles, should be between -1 and 1
   //    cutoff1 = 1st BPF cutoff frequency in Hz
   //    cutoff2 = 2nd BPF cutoff frequency in Hz
-  //    xdelta = sampling interval of filter
+  //    sampInterval = sampling interval of filter
   //    win = window to apply to impulse response
   //    reverse = whether or not to create the filter time-reversed, set to
   //        true if convolution will be done via time domain dot-product
@@ -894,28 +900,29 @@ namespace GenFilter
   //        interpolation
   template <typename T>
   inline int createInterpBPF(int taps, double interpPhase, double cutoff1,
-      double cutoff2, double xdelta, WinType win, bool reverse, bool repeat,
-      vector<float,T> &filtOut)
+      double cutoff2, double sampInterval, WinType win, bool reverse,
+      bool repeat, vector<float,T> &filtOut)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < 0)
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 || cutoff1 < 0)
     {
       throw std::logic_error("[GenFilter::createInterpBPF] Invalid cutoff "
           "frequency specified");
     }
     // setup filter parameters, interp LPF BW is given as a fraction of
     // sampling rate so need to convert our cutoffs from Hz
-    int delay = createInterpFilt(taps,interpPhase,(cutoff2-cutoff1)*xdelta,win,
-        reverse,repeat,filtOut);
+    int delay = createInterpFilt(taps,interpPhase,
+        (cutoff2-cutoff1)*sampInterval,win,reverse,repeat,filtOut);
     // generate cosine to modulate filter, repeat and reverse taps as necessary
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     double phase = (-delay+interpPhase)*phaseIncr;
     if(reverse && repeat)
     {
       for(int i=0; i<taps; ++i)
       {
-        filtOut[2*(taps-1-i)] *= 2*cos(phase); // scale by 2 for LPF -> BPF conversion
+        // scale by 2 for LPF -> BPF conversion
+        filtOut[2*(taps-1-i)] *= 2*cos(phase);
         filtOut[2*(taps-1-i)+1] = filtOut[2*(taps-1-i)];
         phase += phaseIncr;
       }
@@ -924,7 +931,8 @@ namespace GenFilter
     {
       for(int i=0; i<taps; ++i)
       {
-        filtOut[taps-1-i] *= 2*cos(phase); // scale by 2 for LPF -> BPF conversion
+        // scale by 2 for LPF -> BPF conversion
+        filtOut[taps-1-i] *= 2*cos(phase);
         phase += phaseIncr;
       }
     }
@@ -958,7 +966,7 @@ namespace GenFilter
   //    interpPhase = interpolation phase in cycles, should be between -1 and 1
   //    cutoff1 = 1st BPF cutoff frequency in Hz
   //    cutoff2 = 2nd BPF cutoff frequency in Hz
-  //    xdelta = sampling interval of filter
+  //    sampInterval = sampling interval of filter
   //    win = window to apply to impulse response
   //    reverse = whether or not to create the filter time-reversed, set to
   //        true if convolution will be done via time domain dot-product
@@ -968,11 +976,12 @@ namespace GenFilter
   //        interpolation
   template <typename T>
   inline int createInterpBPF(int taps, double interpPhase, double cutoff1,
-      double cutoff2, double xdelta, WinType win, bool reverse,
+      double cutoff2, double sampInterval, WinType win, bool reverse,
       vector<complex<float>,T> &filtOut, bool singleSided=true)
   {
-    // check validity of cutoff and xdelta
-    if(cutoff2 > 1/(2*xdelta) || cutoff2 <= cutoff1 || cutoff1 < -1/(2*xdelta))
+    // check validity of cutoff and sampInterval
+    if(cutoff2 > 1/(2*sampInterval) || cutoff2 <= cutoff1 ||
+        cutoff1 < -1/(2*sampInterval))
     {
       throw std::logic_error("[GenFilter::createInterpBPF] Invalid cutoff "
           "frequency specified");
@@ -980,12 +989,12 @@ namespace GenFilter
     // setup filter parameters, interp LPF BW is given as a fraction of
     // sampling rate so need to convert our cutoffs from Hz
     vector<float> vtmp;
-    int delay = createInterpFilt(taps,interpPhase,(cutoff2-cutoff1)*xdelta,win,
-        false,false,vtmp);
+    int delay = createInterpFilt(taps,interpPhase,
+        (cutoff2-cutoff1)*sampInterval,win,false,false,vtmp);
     filtOut.resize(vtmp.size());
     // generate cosine to modulate filter, repeat and reverse taps as necessary
     // 2*pi*Ts*Fc (2's cancel)
-    double phaseIncr = M_PI*xdelta*(cutoff2+cutoff1);
+    double phaseIncr = M_PI*sampInterval*(cutoff2+cutoff1);
     double phase = (-delay+interpPhase)*phaseIncr;
     if(singleSided)
     {
@@ -1229,13 +1238,34 @@ namespace GenFilter
   inline double windowTap(const double phase, const WinType win)
   {
     double x = M_TWO_PI*phase; // convert to radians
-    if(win == NONE) return 1.0;
-    else if(win == HAMM) return 0.54+0.46*cos(x);
-    else if(win == HANN) return 0.5*(1+cos(x));
-    else if(win == BH61) return 0.44959+0.49364*cos(x)+0.05677*cos(x*2);
-    else if(win == BH67) return 0.42323+0.49755*cos(x)+0.07922*cos(x*2);
-    else if(win == BH74) return 0.40217+0.49703*cos(x)+0.09892*cos(x*2)+0.00188*cos(x*3);
-    else if(win == BH92) return 0.35875+0.48829*cos(x)+0.14128*cos(x*2)+0.01168*cos(x*3);
+    if(win == NONE)
+    {
+      return 1.0;
+    }
+    else if(win == HAMM)
+    {
+      return 0.54+0.46*cos(x);
+    }
+    else if(win == HANN)
+    {
+      return 0.5*(1+cos(x));
+    }
+    else if(win == BH61)
+    {
+      return 0.44959+0.49364*cos(x)+0.05677*cos(x*2);
+    }
+    else if(win == BH67)
+    {
+      return 0.42323+0.49755*cos(x)+0.07922*cos(x*2);
+    }
+    else if(win == BH74)
+    {
+      return 0.40217+0.49703*cos(x)+0.09892*cos(x*2)+0.00188*cos(x*3);
+    }
+    else if(win == BH92)
+    {
+      return 0.35875+0.48829*cos(x)+0.14128*cos(x*2)+0.01168*cos(x*3);
+    }
     else
     {
       throw std::logic_error("[GenFilter::windowTap] Window type not "

@@ -336,12 +336,12 @@ static int nyqSign(int i, int len)
   return ((i - len/2) % 2 == 0) ? 1 : -1;
 }
 
-// windowed sinc lowpass reference, 2*fc*xdelta*sinc(2*fc*t)*w(t/(len-1))
+// windowed sinc lowpass reference, 2*fc*sampInterval*sinc(2*fc*t)*w(t/(len-1))
 //    len = number of taps
 //    cutoff = cutoff frequency in Hz
-//    xdelta = sampling interval in seconds
+//    sampInterval = sampling interval in seconds
 //    win = window type
-static std::vector<ldbl> lpfRef(int len, ldbl cutoff, ldbl xdelta,
+static std::vector<ldbl> lpfRef(int len, ldbl cutoff, ldbl sampInterval,
     WinType win)
 {
   std::vector<ldbl> taps(len);
@@ -349,23 +349,24 @@ static std::vector<ldbl> lpfRef(int len, ldbl cutoff, ldbl xdelta,
   {
     const ldbl t = tapTime(i, len);
     const ldbl u = (len > 1) ? t/(len-1) : 0;
-    taps[i] = 2*cutoff*xdelta*sincRef(2*cutoff*xdelta*t)*winRef(win, u);
+    taps[i] = 2*cutoff*sampInterval*sincRef(2*cutoff*sampInterval*t)*
+        winRef(win, u);
   }
   return taps;
 }
 
-// SRRC lowpass reference at t/Ts = t*xdelta*2*cutoff
+// SRRC lowpass reference at t/Ts = t*sampInterval*2*cutoff
 //    len = number of taps
 //    cutoff = 1/2 the 3 dB bandwidth (1/2 the baud rate) in Hz
-//    xdelta = sampling interval in seconds
+//    sampInterval = sampling interval in seconds
 //    beta = rolloff factor
-static std::vector<ldbl> srrcLpfRef(int len, ldbl cutoff, ldbl xdelta,
+static std::vector<ldbl> srrcLpfRef(int len, ldbl cutoff, ldbl sampInterval,
     ldbl beta)
 {
   std::vector<ldbl> taps(len);
   for(int i=0; i<len; ++i)
   {
-    taps[i] = srrcRef(tapTime(i, len)*xdelta*2*cutoff, beta);
+    taps[i] = srrcRef(tapTime(i, len)*sampInterval*2*cutoff, beta);
   }
   return taps;
 }
@@ -373,15 +374,15 @@ static std::vector<ldbl> srrcLpfRef(int len, ldbl cutoff, ldbl xdelta,
 // moves lowpass reference taps to a center frequency: times 2*cos(2*pi*fc*t)
 //    lowpass = lowpass taps, centered on (len-1)/2
 //    center = center frequency in Hz
-//    xdelta = sampling interval in seconds
+//    sampInterval = sampling interval in seconds
 static std::vector<ldbl> modCos(const std::vector<ldbl>& lowpass, ldbl center,
-    ldbl xdelta)
+    ldbl sampInterval)
 {
   const int len = int(lowpass.size());
   std::vector<ldbl> taps(len);
   for(int i=0; i<len; ++i)
   {
-    taps[i] = 2*cosl(2*PI_L*center*xdelta*tapTime(i, len))*lowpass[i];
+    taps[i] = 2*cosl(2*PI_L*center*sampInterval*tapTime(i, len))*lowpass[i];
   }
   return taps;
 }
@@ -390,15 +391,15 @@ static std::vector<ldbl> modCos(const std::vector<ldbl>& lowpass, ldbl center,
 // e^(j*2*pi*fc*t)
 //    lowpass = lowpass taps, centered on (len-1)/2
 //    center = center frequency in Hz
-//    xdelta = sampling interval in seconds
+//    sampInterval = sampling interval in seconds
 static std::vector<cldbl> modExp(const std::vector<ldbl>& lowpass,
-    ldbl center, ldbl xdelta)
+    ldbl center, ldbl sampInterval)
 {
   const int len = int(lowpass.size());
   std::vector<cldbl> taps(len);
   for(int i=0; i<len; ++i)
   {
-    const ldbl ph = 2*PI_L*center*xdelta*tapTime(i, len);
+    const ldbl ph = 2*PI_L*center*sampInterval*tapTime(i, len);
     taps[i] = cldbl(cosl(ph), sinl(ph))*lowpass[i];
   }
   return taps;
@@ -698,19 +699,20 @@ static void testSincFilters()
       {
         for(int len : FILT_LENS)
         {
-          const double xdelta = 1/rate.fs;
+          const double sampInterval = 1/rate.fs;
           std::vector<float> taps;
           std::vector<std::complex<float> > ctaps;
-          const double delay = GenFilter::createLPF(len, rate.cutoff, xdelta,
-              win, taps);
+          const double delay = GenFilter::createLPF(len, rate.cutoff,
+              sampInterval, win, taps);
           const double cdelay = GenFilter::createLPF(len, rate.cutoff,
-              xdelta, win, ctaps);
-          const std::vector<ldbl> ref = lpfRef(len, rate.cutoff, xdelta, win);
+              sampInterval, win, ctaps);
+          const std::vector<ldbl> ref = lpfRef(len, rate.cutoff, sampInterval,
+              win);
           const std::string desc = fmt("fs %g fc %g %s len %d", rate.fs,
               rate.cutoff, GenFilter::win2str(win).c_str(), len);
           chk.compare(desc, taps, ref);
           cpx.compare(desc, ctaps, toComplex(ref));
-          const double want = (len-1)/2.0*xdelta;
+          const double want = (len-1)/2.0*sampInterval;
           dly.require(fabs(delay-want) <= 1e-15*want && delay == cdelay,
               fmt("%s: delay %g, expected %g", desc.c_str(), delay, want));
         }
@@ -740,28 +742,28 @@ static void testSincFilters()
       {
         for(int len : FILT_LENS)
         {
-          const double xdelta = 1/band.fs;
+          const double sampInterval = 1/band.fs;
           const ldbl center = (ldbl(band.cutoff1) + band.cutoff2)/2;
           const std::vector<ldbl> lowpass = lpfRef(len,
-              (ldbl(band.cutoff2) - band.cutoff1)/2, xdelta, win);
+              (ldbl(band.cutoff2) - band.cutoff1)/2, sampInterval, win);
           const std::string desc = fmt("fs %g %g-%g %s len %d", band.fs,
               band.cutoff1, band.cutoff2, GenFilter::win2str(win).c_str(),
               len);
           if(band.cutoff1 >= 0)
           {
             std::vector<float> taps;
-            GenFilter::createBPF(len, band.cutoff1, band.cutoff2, xdelta, win,
-                taps);
-            chk.compare(desc, taps, modCos(lowpass, center, xdelta));
+            GenFilter::createBPF(len, band.cutoff1, band.cutoff2, sampInterval,
+                win, taps);
+            chk.compare(desc, taps, modCos(lowpass, center, sampInterval));
           }
           std::vector<std::complex<float> > ctaps;
-          GenFilter::createBPF(len, band.cutoff1, band.cutoff2, xdelta, win,
-              ctaps, true);
-          one.compare(desc, ctaps, modExp(lowpass, center, xdelta));
-          GenFilter::createBPF(len, band.cutoff1, band.cutoff2, xdelta, win,
-              ctaps, false);
+          GenFilter::createBPF(len, band.cutoff1, band.cutoff2, sampInterval,
+              win, ctaps, true);
+          one.compare(desc, ctaps, modExp(lowpass, center, sampInterval));
+          GenFilter::createBPF(len, band.cutoff1, band.cutoff2, sampInterval,
+              win, ctaps, false);
           two.compare(desc, ctaps, toComplex(modCos(lowpass, center,
-              xdelta)));
+              sampInterval)));
         }
       }
     }
@@ -782,13 +784,13 @@ static void testSincFilters()
       {
         for(int len : FILT_LENS)
         {
-          const double xdelta = 1/rate.fs;
+          const double sampInterval = 1/rate.fs;
           std::vector<float> taps;
           std::vector<std::complex<float> > ctaps;
-          GenFilter::createHPF(len, rate.cutoff, xdelta, win, taps);
-          GenFilter::createHPF(len, rate.cutoff, xdelta, win, ctaps);
+          GenFilter::createHPF(len, rate.cutoff, sampInterval, win, taps);
+          GenFilter::createHPF(len, rate.cutoff, sampInterval, win, ctaps);
           const std::vector<ldbl> ref = modNyq(lpfRef(len,
-              1/(2*ldbl(xdelta)) - rate.cutoff, xdelta, win));
+              1/(2*ldbl(sampInterval)) - rate.cutoff, sampInterval, win));
           const std::string desc = fmt("fs %g fc %g %s len %d", rate.fs,
               rate.cutoff, GenFilter::win2str(win).c_str(), len);
           chk.compare(desc, taps, ref);
@@ -914,20 +916,20 @@ static void testSrrc()
           for(int odd=0; odd<2; ++odd)
           {
             const int len = int(2*span*sps) + odd;
-            const double xdelta = 1/(baud*sps);
+            const double sampInterval = 1/(baud*sps);
             const double cutoff = baud/2;
             std::vector<float> taps;
             std::vector<std::complex<float> > ctaps;
-            const double delay = GenFilter::createLSRRC(len, cutoff, xdelta,
-                beta, taps);
-            GenFilter::createLSRRC(len, cutoff, xdelta, beta, ctaps);
-            const std::vector<ldbl> ref = srrcLpfRef(len, cutoff, xdelta,
+            const double delay = GenFilter::createLSRRC(len, cutoff,
+                sampInterval, beta, taps);
+            GenFilter::createLSRRC(len, cutoff, sampInterval, beta, ctaps);
+            const std::vector<ldbl> ref = srrcLpfRef(len, cutoff, sampInterval,
                 beta);
             const std::string desc = fmt("baud %g sps %g beta %g len %d",
                 baud, sps, beta, len);
             chk.compare(desc, taps, ref);
             cpx.compare(desc, ctaps, toComplex(ref));
-            const double want = (len-1)/2.0*xdelta;
+            const double want = (len-1)/2.0*sampInterval;
             dly.require(fabs(delay-want) <= 1e-15*want, fmt("%s: delay %g, "
                 "expected %g", desc.c_str(), delay, want));
           }
@@ -957,34 +959,36 @@ static void testSrrc()
       {
         for(int len : lens)
         {
-          const double xdelta = 1/band.fs;
+          const double sampInterval = 1/band.fs;
           const ldbl center = (ldbl(band.cutoff1) + band.cutoff2)/2;
           const std::vector<ldbl> lowpass = srrcLpfRef(len,
-              (ldbl(band.cutoff2) - band.cutoff1)/2, xdelta, beta);
+              (ldbl(band.cutoff2) - band.cutoff1)/2, sampInterval, beta);
           const std::string desc = fmt("fs %g %g-%g beta %g len %d", band.fs,
               band.cutoff1, band.cutoff2, beta, len);
           std::vector<float> taps;
           std::vector<std::complex<float> > ctaps;
           if(band.cutoff1 >= 0)
           {
-            GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2, xdelta,
-                beta, taps);
-            chk.compare(desc, taps, modCos(lowpass, center, xdelta));
+            GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2,
+                sampInterval, beta, taps);
+            chk.compare(desc, taps, modCos(lowpass, center, sampInterval));
             // highpass at the band's upper edge
             const std::vector<ldbl> ref = modNyq(srrcLpfRef(len,
-                1/(2*ldbl(xdelta)) - band.cutoff2, xdelta, beta));
-            GenFilter::createHSRRC(len, band.cutoff2, xdelta, beta, taps);
-            GenFilter::createHSRRC(len, band.cutoff2, xdelta, beta, ctaps);
+                1/(2*ldbl(sampInterval)) - band.cutoff2, sampInterval, beta));
+            GenFilter::createHSRRC(len, band.cutoff2, sampInterval, beta,
+                taps);
+            GenFilter::createHSRRC(len, band.cutoff2, sampInterval, beta,
+                ctaps);
             hpf.compare(desc, taps, ref);
             chp.compare(desc, ctaps, toComplex(ref));
           }
-          GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2, xdelta,
+          GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2, sampInterval,
               beta, ctaps, true);
-          one.compare(desc, ctaps, modExp(lowpass, center, xdelta));
-          GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2, xdelta,
+          one.compare(desc, ctaps, modExp(lowpass, center, sampInterval));
+          GenFilter::createBSRRC(len, band.cutoff1, band.cutoff2, sampInterval,
               beta, ctaps, false);
           two.compare(desc, ctaps, toComplex(modCos(lowpass, center,
-              xdelta)));
+              sampInterval)));
         }
       }
     }
@@ -999,7 +1003,7 @@ static void testSrrc()
     // too close, the closed form loses all accuracy to its 0/0, so the
     // functions take its limit there, which they must not do too far away.
     // createLSRRC puts the tap 4 samples from t=0 (cutoff =
-    // edge*(1+delta)/8 at xdelta = 1), createInterpSRRC at
+    // edge*(1+delta)/8 at sampInterval = 1), createInterpSRRC at
     // t = n + phase = edge*(1+delta) (bw = 1).
     Check chk("SRRC near t = Ts/(4*beta)", TAP_TOL);
     const double deltas[] = {1e-4, 1e-6, 1e-7, 2e-8, 1e-8, 5e-9, 1e-9, 1e-10,
@@ -1224,7 +1228,7 @@ static void testInterp()
     chk.done(fmt("worst %.2e", worst));
   }
   {
-    // real: the lowpass interpolation filter at bw = (c2-c1)*xdelta times
+    // real: the lowpass interpolation filter at bw = (c2-c1)*sampInterval times
     // 2*cos(2*pi*fc*t), all 4 layouts; complex: e^(j*2*pi*fc*t) single
     // sided, the real taps double sided, plain and reversed
     Check chk("createInterpBPF", TAP_TOL);
@@ -1242,16 +1246,16 @@ static void testInterp()
         {
           for(double phase : INTERP_PHASES)
           {
-            const double xdelta = 1/band.fs;
+            const double sampInterval = 1/band.fs;
             const ldbl center = (ldbl(band.cutoff1) + band.cutoff2)/2;
             const std::vector<ldbl> lowpass = interpRef(len, phase,
-                (ldbl(band.cutoff2) - band.cutoff1)*xdelta, win);
+                (ldbl(band.cutoff2) - band.cutoff1)*sampInterval, win);
             // modulation at the taps' interpolation times
             std::vector<ldbl> realRef(len);
             std::vector<cldbl> cpxRef(len);
             for(int i=0; i<len; ++i)
             {
-              const ldbl ph = 2*PI_L*center*xdelta*interpTime(i, len,
+              const ldbl ph = 2*PI_L*center*sampInterval*interpTime(i, len,
                   phase);
               realRef[i] = 2*cosl(ph)*lowpass[i];
               cpxRef[i] = cldbl(cosl(ph), sinl(ph))*lowpass[i];
@@ -1269,8 +1273,8 @@ static void testInterp()
               {
                 std::vector<float> taps;
                 const int delay = GenFilter::createInterpBPF(len, phase,
-                    band.cutoff1, band.cutoff2, xdelta, win, reverse, repeat,
-                    taps);
+                    band.cutoff1, band.cutoff2, sampInterval, win, reverse,
+                    repeat, taps);
                 chk.compare(desc, taps, layout(realRef, reverse, repeat));
                 dly.require(delay == want, fmt("%s: delay %d, expected %d",
                     desc.c_str(), delay, want));
@@ -1278,11 +1282,11 @@ static void testInterp()
               if(repeat) continue;   // no repeat layout for complex taps
               std::vector<std::complex<float> > ctaps;
               const int delay = GenFilter::createInterpBPF(len, phase,
-                  band.cutoff1, band.cutoff2, xdelta, win, reverse, ctaps,
+                  band.cutoff1, band.cutoff2, sampInterval, win, reverse, ctaps,
                   true);
               one.compare(desc, ctaps, layout(cpxRef, reverse, false));
               GenFilter::createInterpBPF(len, phase, band.cutoff1,
-                  band.cutoff2, xdelta, win, reverse, ctaps, false);
+                  band.cutoff2, sampInterval, win, reverse, ctaps, false);
               two.compare(desc, ctaps, layout(toComplex(realRef), reverse,
                   false));
               dly.require(delay == want, fmt("%s complex: delay %d, "
