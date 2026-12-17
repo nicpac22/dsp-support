@@ -21,18 +21,19 @@
 //  Created:  2022/11/05
 // 
 //  Description:
-//    Generates a polyphase filter bank from a FIR input filter.  For various
-//    classes of windowed sinc filters, this class can generate the canonical
-//    filter then divide it into a filter bank.  All filters in the polyphase
-//    filter bank will be aligned to start on an address boundary equal to the
-//    SSE or AVX register size for the given architecture so as to result in
-//    efficient loads/stores.  Each filter in the bank will also be 0-padded
-//    so the length of the filter is a multiple of the SSE or AVX register
-//    to result in efficient dot-products with the filter.  By default, the
-//    filters in the bank will be time-reversed so convolution can be achieved
-//    with a time-domain dot-product.  Filters are stored internally in
-//    contiguous memory (STL vector) but can be accessed either by index or
-//    desired interpolation phase.
+//    Generates a polyphase filter bank of lower rate filters from a high-rate
+//    FIR input filter.  The canonical high-rate filter may be explicitly
+//    provided or this class may produce one based on various windowed sinc
+//    designs.  All filters in the polyphase filter bank will be aligned to
+//    start on an address boundary equal to the SIMD register size for the
+//    given architecture so as to result in efficient loads/stores.  Each
+//    filter in the bank will also be zero-padded so the length of the filter
+//    is a multiple of the SIMD registers to result in efficient dot-products
+//    with the filter.  By default, the filters in the bank will be
+//    time-reversed so convolution can be achieved with a time-domain
+//    dot-product.  Filters are stored internally in contiguous memory (STL
+//    vector) but can be accessed either by index or desired interpolation
+//    phase.
 //
 //    When generating windowed sinc filters, the following windowing functions
 //    may be applied to the time domain taps:
@@ -61,9 +62,9 @@
 #include <cmath>
 #include <string>
 #include <stdexcept>
-#include <complex>  // for Complex8 data type
+#include <iostream> // for cerr
+#include <complex>
 #include "aligned_allocator.h"
-#include "config.h"
 
 using std::vector;
 using std::string;
@@ -86,18 +87,20 @@ class Polyphase
     //==============//
     // Constructors //
     //==============//
-    // Default constructor creates a small windowed sinc filter bank, the total
+    // Default constructor which creates a windowed sinc filter bank, the total
     // number of taps in the canonical (high rate) windowed sinc filter will be
-    // tapsPerFilt*numFilters but may contain some 0-valued taps on the edges
-    // to ensure the filter is centered on time T=0 and that one of the taps is
-    // at time T=0
+    // tapsPerFilt*numFilters but may have some additional 0-valued taps added
+    // to the edges to ensure the filter is centered on time T=0 and that one
+    // of the taps is explicitly at time T=0.  The filter bank will be
+    // structured so as to interpolate phases [-.5 : .5).
     //    numFilters = desired number of filters in the polyphase bank, 
     //    tapsPerFilt = number of teps per filter in each low rate filter in
     //        the bank
     //    bw = bandwidth of the sinc interpolation filter as a fraction of
-    //        the input sampling rate, i.e. at the rate of the polyphase filter
-    //        not the upsampled canonical filter (a bw of .95 means 95% of the
-    //        input bw, a bw > 1 is allowed but may result in aliasing)
+    //        the sampling rate of the data to be interpolated, i.e. at the
+    //        rate of the polyphase filter not the upsampled canonical filter
+    //        (a bw of .95 means 95% of the data bw, a bw > 1 is allowed but
+    //        may result in aliasing)
     //    win = window function for the sinc interpolation filter, see
     //        genfilter.h for choices as this class is actually used to
     //        generate the canonical filter
@@ -106,8 +109,10 @@ class Polyphase
 
     // Constructor for generating a SRRC filter bank, the total number of taps
     // in the canonical (high rate) SRRC filter will be tapsPerFilt*numFilters
-    // but may contain some 0-valued taps on the edges to ensure the filter is
-    // centered on time T=0 and that one of the taps is at T=0
+    // but  may have some additional 0-valued taps added to the edges to ensure
+    // the filter is centered on time T=0 and that one of the taps is
+    // explicitly at time T=0.  The filter bank will be structured so as to
+    // interpolate phases [-.5 : .5).
     //    numFilters = desired number of filters in the polyphase bank, 
     //    tapsPerFilt = number of teps per filter in each low rate filter in
     //        the bank
@@ -131,7 +136,8 @@ class Polyphase
     //    numFilters = number of filters to split the canonical filter into
     //    initPhase = desired interpolation phase of the first filter in the
     //        bank, filters will be ordered in increasing phase increments of
-    //	      1.0/numFilters cycles
+    //	      1.0/numFilters cycles, must be between -1.0 and 1.0 (typical
+    //        values are -.5 or 0 so bank goes from [-.5:.5) or [0:1))
     Polyphase(T const * const filter, const int len, const double delay,
         const double sampInterval, const int numFilters,
         const double initPhase);
