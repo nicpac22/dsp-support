@@ -8,7 +8,7 @@
  * This program is distributed in the hope that it will be useful, but 
  * WITHOUT ANY WARRANTY; without even the implied warranty of 
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU 
- * Lesser General Lesser Public License for more details.
+ * Lesser General Public License for more details.
  *
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
@@ -27,8 +27,8 @@
 //    filter bank.  The user may specify their own filter or choose from a
 //    a selection of windowed sinc or SRRC pulse shapes to create the polyphase
 //    filter bank.  The phase accumulator for the resampler is double precision
-//    floating point but all filter taps and filtering is performed as single
-//    precision.  Although resampling rate may be arbitrary, the phase
+//    floating point but all filter taps and filtering operations will be
+//    single precision.  Although resampling rate may be arbitrary, the phase
 //    precision (and thus instantaneous timing error) of a any interpolated
 //    sample is determined by the number of filters in the filter bank (more
 //    filters = smaller maximum phase error but filter bank takes up more
@@ -38,18 +38,8 @@
 //    Filtering (interpolation) is performed in the time domain as a
 //    dot-product between data and time-reversed filter so all filters in the
 //    bank are produced time-reverse.  In addition to user-defined filters, a
-//    basic sinc filter with windowing function can be applied with choices of
-//    the following windows:
-//
-//    Name            Sidelobe Equivalent   Rolloff     Window Type 
-//                    Max (dB) Bandwidth  (dB/Octave) 
-//    GenFilter::NONE   -13      1.00        6        Rectangle (unwindowed sinc)
-//    GenFilter::HANN   -32      1.50       18        Hann (cosine bell) 
-//    GenFilter::HAMM   -43      1.36        6        Hamming (bell on pedestal)
-//    GenFilter::BH61   -61      1.61        6        Blackman-Harris 3 weight  
-//    GenFilter::BH67   -67      1.71        6        Blackman-Harris 3 weight optimal
-//    GenFilter::BH74   -74      1.79        6        Blackman-Harris 4 weight  
-//    GenFilter::BH92   -92      2.00        6        Blackman-Harris 4 weight optimal
+//    windowed sinc filter may be constructed using any of the window functions
+//    in genfilter.h.
 //
 //    In place of the window argument, the user may specify a rolloff factor
 //    for a square-root-raised-cosine (SRRC) interpolator.
@@ -62,10 +52,10 @@
 //    getDesired uses the phase value of the internal phase accumulator (the
 //    phase that the interpolator is attempting to achieve) while getActual
 //    uses the phase that the interpolator was able to achieve by rounding to
-//    the closest filter in the bank to the desired phase.  For most
+//    the closest filter in the bank for the desired phase.  For most
 //    applications the values returned by getDesiredSamp() will be sufficient
 //    as they reflect the resampler's phase value "on average" and the
-//    instantaneous jitter of the actual vs. desired will be negligeable as
+//    instantaneous jitter of the actual vs. desired will be negligible as
 //    long as there are a decent number of filters in the bank (>1000 or so).
 //
 //    NOTES:
@@ -76,30 +66,15 @@
 //    can return a phase equal to 1 due to the fact that it needs to choose
 //    the filter closest to the desired phase (see note 2).    
 //
-//    2. Since the interpoaltor is implemented as a bank of pre-computed sincs
-//    rather than generating sincs on the fly (computationally intensive),
+//    2. Since the interpoaltor is implemented as a bank of pre-computed sincs,
 //    the instantaneous phase of the resampler is limited to a discrete set
-//    of values in the range [0:1/N:1] cycles where N is the number of
+//    of values in the range [-.5:1/N:.5) cycles where N is the number of
 //    filters in the bank.  This means that an interpolated sample can
 //    potentially have a maximum phase error of +- 1/(2*N) cycles
 //    vs. the expected phase of a true arbitrary rate resampler.  The setPhase 
 //    and getActualPhase methods will return the actual phase achieved.
 //    This may differ slightly from the internal phase accumulator which
-//    tracks the desired phase and can be accessed via getDesiredPhase().
-//
-//    3. Based on the compiler optimizations available on your platform (SSE2)
-//    there may be miniscule differences in rounding error of the phase
-//    accumulator if the ratio of input to output rates is an irrational number
-//    or goes to more than 15 significant digits.  This rounding error can
-//    manifest as a slight rate difference (on the order of 1e-15*input rate)
-//    in the output data.  The rate differences stem from the fact that,
-//    depending on optimization level, the phase accumulator may be incremented
-//    by 2 or 4 times the normal per-sample phase increment which is trying to
-//    represent an irrational number as a double precision float.  This can
-//    cause a loss of precision in the lowest digit of the phase accumulator at
-//    different times in the input signal.  Note that even when resampling to
-//    an irrational rate, the getPhase() methods will appropriately reflect the
-//    internal accumulator so timecode can be adjusted properly.
+//    tracks the desired phase (accessed via getDesiredPhase()).
 //
 //==============================================================================
 
@@ -110,8 +85,7 @@
 #include <stdexcept>
 #include <iomanip>
 #include <math.h>
-#include "complex_num.h"
-#include "sincbank.h"
+#include <complex>
 #include "evm.h"
 #include "genfilter.h"
 #include "aligned_allocator.h"

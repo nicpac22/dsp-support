@@ -1,4 +1,5 @@
 unit_test/evm_unit_test
+unit_test/genfilter_unit_test
 build/
 __pycache__/
 .pytest_cache/

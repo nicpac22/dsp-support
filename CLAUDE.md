@@ -29,7 +29,24 @@ g++ ... -DDISABLE_SIMD ...     # scalar "default" branch
 g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I../include/ -o ut_san evm_unit_test.cc
 ```
 
-The untracked `ut_AVX`, `ut_AVX2`, `ut_scalar`, `ut_san` binaries in `unit_test/` are these variants. The code also targets Intel `icpx` (`-xHost` in place of `-march=native`). `evm_tail_speed_comparison.cc` is a benchmark, not a test. There is no `.gitignore`, so never stage built binaries.
+The untracked `ut_AVX`, `ut_AVX2`, `ut_scalar`, `ut_san` binaries in `unit_test/` are these variants. The code also targets Intel `icpx` (`-xHost` in place of `-march=native`). `evm_tail_speed_comparison.cc` is a benchmark, not a test. `.gitignore` lists only `unit_test/evm_unit_test` and `unit_test/genfilter_unit_test`, so never stage other built binaries.
+
+`genfilter_unit_test.cc` tests `genfilter.h` (39 checks, 3 to 5 seconds). The header has no SIMD paths, so one build per compiler is enough:
+
+```sh
+g++ -std=c++17 -O2 -I../include/ -o genfilter_unit_test genfilter_unit_test.cc
+```
+
+It compares every filter tap by tap against long double references written from the definitions, within 2e-7 of the largest tap:
+- the windows from Harris's published coefficients,
+- lowpass taps as a windowed sinc, bandpass taps as that times 2cos(2*pi*fc*t) (e^(j*2*pi*fc*t) for single sided complex filters), and highpass taps as the lowpass taps with alternating signs,
+- the interpolation filters from the documented delay rule, in every reverse/repeat layout.
+
+The grids cover odd and even lengths, every window, several sample rates, cutoffs and rolloffs, and interpolation phases from -1 to 1. The SRRC reference is the inverse Fourier transform of the square root of the raised cosine spectrum, integrated numerically, so it has no 0/0 at t = Ts/(4*beta). The rates (and the interpolation bandwidth 1/7 with beta = 0.35) put taps on that point or a rounding error away from it. The test also checks:
+- the windows' peak sidelobes and ENBW against the header's table,
+- the -6 dB (windowed sinc) and -3 dB (SRRC) cutoffs in the frequency responses,
+- interpolation of test tones with the documented index d = k-(taps-1-n),
+- that invalid arguments throw `std::logic_error` itself, not a `std::length_error` from a vector allocation.
 
 Build and test with both g++ and icpx, make sure to test AVX512, AVX2, AVX, and
 default paths through use of DISABLE_<ISA>. With icpx, also build with `-DDISABLE_SVML`, which switches the AVX-512/AVX2 `polToCart` and complex exponentials and the AVX `exp`/`log` from SVML to `evm_trig.h`.
@@ -114,8 +131,8 @@ dot-product methods which will normally be run on shorter buffers.
 
 ## Other headers
 
-These predate evm.h and are not exercised by the current tests:
-- `genfilter.h` (namespace `GenFilter`): windowed-sinc FIR design.
+These predate evm.h. Apart from `genfilter.h`, which `unit_test/genfilter_unit_test.cc` tests, the current tests don't exercise them:
+- `genfilter.h` (namespace `GenFilter`): windowed-sinc, SRRC and interpolation FIR design.
 - `polyphase.h`: polyphase filter bank from such filters.
 - `resampler.h` / `resamplerps.h`: arbitrary-rate resampling. Both define `class Resampler`, so never include both in one translation unit. They still refer to old `-DHAVE_SSE*` / `HAVE_CONFIG_H` macros and an `inc/config.h` that doesn't exist.
 - `constel.h` (namespace `Constel`): PSK/QAM constellations and bit mapping.
