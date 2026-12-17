@@ -15,7 +15,7 @@
  */
 
 //==============================================================================
-//  Name:     resamplerps.h
+//  Name:     resampler.h
 //
 //  Purpose:  Performs arbitrary rate resampling and pulse-shape filtering
 //            with user-defined pulse shape
@@ -78,8 +78,8 @@
 //
 //==============================================================================
 
-#ifndef RESAMPLERPS_H
-#define RESAMPLERPS_H
+#ifndef RESAMPLER_H
+#define RESAMPLER_H
 
 #include <vector>
 #include <stdexcept>
@@ -990,4 +990,4 @@ inline int Resampler::_computeInterpPhases(const double phaseIncr)
   return nout;
 }
 
-#endif // RESAMPLERPS_H
+#endif // RESAMPLER_H
