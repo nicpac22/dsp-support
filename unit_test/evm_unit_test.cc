@@ -2442,6 +2442,209 @@ static bool bitsDenormal(const float v)
   return m != 0 && m < 0x00800000u;
 }
 
+//==============================================================================
+// firstGreater / firstLess test driver
+//
+//   runEvm(in, len, thresh)  calls the EVM function
+//
+// The result must be the index of the first element > thresh (< thresh for
+// firstLess), or len if there is none (len itself for len <= 0).  Whether a
+// value matches is decided from the float bits as integers (with a denormal
+// counted as zero under DAZ, as the compares see it), so icpx's fast math
+// can't fold the expected results.  Each length runs with the input starting
+// 0 to 15 floats past a 64-byte boundary (the SIMD versions check the first
+// register of a long buffer and then go on from the next boundary; past 300
+// elements, at 0, 1, 8 and 15) and at thresholds +-0.25, +-0, +-3.5, +-INF and
+// NaN, which nothing matches.  The elements before a match are drawn from the
+// values that don't match (ties, neighbours on the other side, zeros of both
+// signs, denormals, the infinity on the other side), with none, about half or
+// all of them NaN.  The elements after it are a mix of matching values, others
+// and NaN, so it has to be the first match that is returned, or (with none or
+// all of the others NaN) more of the same, so that the match is the only one
+// and nothing else in its pass of a SIMD loop can lead to it.  The match goes
+// to every position (past 300 elements, the first 256, the last 130, which
+// covers the last pass of the AVX-512 loop, and every 61st), moving from the
+// end to the start.  NaN must never match: the AVX-512 versions run 7 of
+// every 8 registers through a running max (min for firstLess), which would
+// lose a match in the lane of a NaN if max_ps's operands were the other way
+// round.  The floats right before the start and past the end match, so a read
+// outside the buffer that took part would change the result, and on unix-like
+// systems each length also runs with the input right before a PROT_NONE page.
+//==============================================================================
+template<class FEVM>
+static void checkFirst(const char* name, const bool greater, FEVM runEvm)
+{
+  ++gTests;
+  const bool daz = (_mm_getcsr() & _MM_DENORMALS_ZERO_MASK) ==
+                   _MM_DENORMALS_ZERO_ON;
+  const float inf  = std::numeric_limits<float>::infinity();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float fmin = std::numeric_limits<float>::min();
+  const float fmax = std::numeric_limits<float>::max();
+  const float dmin = std::numeric_limits<float>::denorm_min();
+  // a copy of the generator, so that the later tests get the same data
+  std::mt19937 r(gRng);
+
+  // ordered like the values, with zeros of both signs (and denormals under
+  // DAZ) equal to 0
+  auto key = [daz](const float v)
+  {
+    const uint32_t b = floatBits(v);
+    int64_t mag = b & 0x7fffffffu;
+    if(daz && mag < 0x00800000) mag = 0;
+    return (b >> 31) ? -mag : mag;
+  };
+  auto matches = [&](const float v, const float t)
+  {
+    if(bitsNan(v) || bitsNan(t)) return false;
+    return greater ? (key(v) > key(t)) : (key(v) < key(t));
+  };
+
+  const float threshs[] = {0.25f, -0.25f, 0.0f, -0.0f, 3.5f, -3.5f, inf, -inf,
+                           qnan};
+  std::vector<float> pool = {0.0f, -0.0f, dmin, -dmin, 1.0e-40f, -1.0e-40f,
+      fmin, -fmin, 1.0f, -1.0f, fmax, -fmax, inf, -inf, qnan};
+  const float near[] = {0.25f, 3.5f};
+  for(int k=0; k<2; ++k)
+  {
+    pool.push_back(near[k]);
+    pool.push_back(-near[k]);
+    pool.push_back(std::nextafter(near[k], inf));
+    pool.push_back(-std::nextafter(near[k], inf));
+    pool.push_back(std::nextafter(near[k], 0.0f));
+    pool.push_back(-std::nextafter(near[k], 0.0f));
+  }
+  for(int k=0; k<32; ++k) pool.push_back(4.0f*gAf[k]);
+
+  std::vector<int> lens(gLengths);
+  lens.push_back(2000);
+  lens.push_back(4173); // 32 passes of the AVX-512 loop and 77 more
+  const int maxLen = 4173;
+  const int lead = 64; // floats before the start of the input
+  std::vector<float> store(maxLen + lead + 16 + 32 + 16);
+  const int align = static_cast<int>(
+      (64 - reinterpret_cast<uintptr_t>(store.data())%64)%64/sizeof(float));
+  std::vector<float> base(maxLen), hi(maxLen);
+  const int fewOffsets[] = {0, 1, 8, 15};
+  // NaN fraction before the match, and whether the elements after it match too
+  const double nanFrac[] = {0.0, 0.5, 1.0, 0.0, 1.0};
+  const bool   single[]  = {false, false, false, true, true};
+
+  long compared = 0;
+  int  nbad = 0, nshown = 0;
+  // runs one case and checks the result
+  auto runCase = [&](const float* in, const int len, const float t,
+                     const int want, const int off, const double frac)
+  {
+    const int got = runEvm(in, len, t);
+    ++compared;
+    if(got == want) return;
+    ++nbad;
+    if(nshown < MAX_REPORT)
+    {
+      ++nshown;
+      printf("      len=%-5d evm=%d baseline=%d [thresh %g, start %d floats "
+             "past 64 bytes, NaN fraction %.1f]\n", len, got, want, t, off,
+             frac);
+    }
+  };
+
+  for(const float t : threshs)
+  {
+    std::vector<float> lo, hit;
+    for(const float v : pool)
+    {
+      if(matches(v, t)) hit.push_back(v);
+      else if(!bitsNan(v)) lo.push_back(v);
+    }
+    // read outside the buffer: a match (anything when nothing matches)
+    const float outside = hit.empty() ? 1.0e30f : hit[0];
+    for(size_t li=0; li<lens.size(); ++li)
+    {
+      const int len   = lens[li];
+      const int valid = (len > 0) ? len : 0;
+      const bool many = (valid <= 300);
+      for(int oi=0; oi<(many ? 16 : 4); ++oi)
+      {
+        const int off = many ? oi : fewOffsets[oi];
+        float* const in = store.data() + align + lead + off;
+        for(int fi=0; fi<5; ++fi)
+        {
+          const double frac = nanFrac[fi];
+          for(int k=-16; k<0; ++k) in[k] = outside;
+          for(int k=valid; k<valid+32; ++k) in[k] = outside;
+          for(int k=0; k<valid; ++k)
+          {
+            const bool isNan = (frac >= 1.0) ||
+                (frac > 0.0 && (r() & 1) != 0);
+            base[k] = isNan ? qnan : lo[r()%lo.size()];
+            hi[k] = single[fi] ? base[k] : pool[r()%pool.size()];
+            in[k] = base[k];
+          }
+          runCase(in, len, t, len, off, frac); // nothing matches
+          if(hit.empty()) continue;
+          for(int p=valid-1; p>=0; --p)
+          {
+            in[p] = hit[r()%hit.size()];
+            if(many || p < 256 || valid - p <= 130 || p%61 == 0)
+              runCase(in, len, t, p, off, frac);
+            in[p] = hi[p];
+          }
+        }
+      }
+    }
+  }
+
+#if defined(__unix__)
+  // the input right before an inaccessible page, nothing or the last element
+  // matching
+  GuardedBuf g(maxLen + 16);
+  int nfault = 0;
+  for(const float t : {0.25f, -0.0f})
+  {
+    for(size_t li=0; li<lens.size(); ++li)
+    {
+      const int len = lens[li];
+      if(len <= 0) continue;
+      float* const in = g.end - len;
+      for(int k=0; k<len; ++k) in[k] = greater ? -1.0f : 1.0f;
+      for(int last=0; last<2; ++last)
+      {
+        if(last) in[len-1] = greater ? 2.0f : -2.0f;
+        int got = -1;
+        if(filtRunGuarded([&]{ got = runEvm(in, len, t); }))
+        {
+          ++nbad;
+          ++nfault;
+          if(nshown < MAX_REPORT)
+          {
+            ++nshown;
+            printf("      len=%-5d read past the end of the input (fault)\n",
+                   len);
+          }
+          continue;
+        }
+        runCase(in, len, t, last ? len-1 : len,
+                static_cast<int>(reinterpret_cast<uintptr_t>(in)%64/4), 0.0);
+      }
+    }
+  }
+#endif
+
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+
+  printf("  %-34s %s  [%ld searches, exact", name, pass ? "PASS" : "FAIL",
+         compared);
+  if(nbad) printf(", %d wrong", nbad);
+#if defined(__unix__)
+  if(nfault) printf(", %d faults", nfault);
+#endif
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
 // expected result: kind 0 = finite value, 1 = NaN, 2 = infinity, 3 = zero
 struct InvWant { int kind; bool neg; double val; };
 
@@ -4365,6 +4568,15 @@ int main(int argc, char** argv)
     printf("  %-34s %s  [nbufs 0 and -1 leave out untouched]\n",
            "signedAbsMin/Max(0 buffers)", ok ? "PASS" : "FAIL");
   }
+
+  //--- firstGreater / firstLess : first element past a threshold ------------
+  printf("\nfirstGreater / firstLess\n");
+  checkFirst("firstGreater", true,
+    [](const float* a, int n, float t)
+      { return EVM::firstGreater(a, n, t); });
+  checkFirst("firstLess", false,
+    [](const float* a, int n, float t)
+      { return EVM::firstLess(a, n, t); });
 
   //--- threshCmp / blend : choose in1 or in2 by comparing with a threshold --
   printf("\nthreshCmp / blend\n");

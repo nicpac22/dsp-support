@@ -128,6 +128,10 @@
 //        element in a series of buffers
 //    signedAbsMax = point-by-point maximum of the absolute value of each
 //        element in a series of buffers
+//    firstGreater = return the index of the first element in an input buffer
+//        that is greater than a threshold
+//    firstLess = return the index of the first element in an input buffer that
+//        is less than a threshold
 //    threshCmp = comparison of each element of a buffer with a threshold,
 //        choosing to output the element if it is above the threshold or the
 //        value of a second buffer if it is below the threshold
@@ -374,6 +378,14 @@
 //        deviation on each sample, with standard deviation multiplied by a
 //        constant (mean+K*stddev), intended for computing thresholds on a
 //        per-sample basis based on number of standard deviations above the mean 
+//    slidingNormSqInvr = compute a buffer of normalization values by summing
+//        the magnitude squared over a sliding window then taking the inverse
+//        using a fast reciprocal approximation, either with or without mean
+//        removal
+//    slidingNormSqInvrSqrt = compute a buffer of normalization values by
+//        summing the magnitude squared over a sliding window then taking
+//        the inverse square root using a fast reciprocal approximation, either
+//        with or without mean removal
 //    snrCnvrt = converts a normalized correlation quality metric to an SNR
 //        approximation by computing in[i]/max(1-in[i], eps) using a reciprocal
 //        approximation
@@ -700,7 +712,31 @@ namespace EVM
   //        for len output samples
   inline void signedAbsMax(float const * const * const in, const int nbufs,
       const int len, float * const out);
+  
+  // Find the index of the first element in a buffer that is greater than a
+  // threshold using an ordered compare (i.e. NaN never matches and thresh=NaN
+  // matches nothing).  If none of the elements are greater than the threshold,
+  // the length is returned.
+  //    in = buffer of elements to compare to threshold
+  //    len = number of elements to check
+  //    thresh = threshold to compare elements with
+  //    EVM::firstGreater = index of first element in buffer greater than
+  //        thresh or len if no elements greater than thresh were encountered
+  inline int firstGreater(float const * const in, const int len,
+      const float thresh);
 
+  // Find the index of the first element in a buffer that is less than a
+  // threshold using an ordered compare (i.e. NaN never matches and thresh=NaN
+  // matches nothing).  If none of the elements are less than the threshold,
+  // the length is returned.
+  //    in = buffer of elements to compare to threshold
+  //    len = number of elements to check
+  //    thresh = threshold to compare elements with
+  //    EVM::firstLess = index of first element in buffer less than
+  //        thresh or len if no elements less than thresh were encountered
+  inline int firstLess(float const * const in, const int len,
+      const float thresh);
+  
   // Given a threshold and two input buffers, compares elements of the first
   // input buffer with the threshold, replacing any values less than the
   // threshold with the value from the second input buffer and putting the
@@ -2528,6 +2564,72 @@ namespace EVM
   inline void meanStddevSum(float const * const in, const int len,
       float * const out, float &initMean, float &initVar, const float expCoeff);
   
+  // Compute a buffer of normalization factors which can be applied via
+  // muiltiplication.  The factors are computed by summing the magnitude
+  // squared of the input data over a sliding window with the mean removed
+  // then taking the inverse to convert from a divisor to a multiplicand.  Due
+  // to compounded rounding error in the sliding sum, an additional factor is
+  // applied to keep the normalization values slightly higher than the true
+  // magnitude squared so that the normalized data does not exceed unity.  This
+  // version converts normalization values to scale factors with an inverse vs.
+  // inverse square root to normalize the mangitude squared of another buffer
+  // such as the output of a correlator.  
+  //    in = buffer of input data to compute normalization factors from, must
+  //        contain len+win-1 elements
+  //    len = number of normalization factors to compute
+  //    win = sliding window length in samples to sum over
+  //    mscale = scale factor to keep accumulation error from growing the mean
+  //        and shrinking the normalization factor resulting in the normalized
+  //        values exceeding unity, expected to be a value just slightly less
+  //        than 1
+  //    out = output buffer of normalization factors
+  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
+      const int win, const double mscale, float * const out);
+  inline void slidingNormSqInvr(float const * const in, const int len,
+      const int win, const double mscale, float * const out);  
+  // Overloaded version that does not remove the mean
+  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
+      const int win, float * const out);
+  inline void slidingNormSqInvr(float const * const in, const int len,
+      const int win, float * const out);
+  
+  // Same as above but assumes the magnitude squared of the input was
+  // pre-computed externally
+  inline void slidingNormSqInvr(float const * const magsq,
+      complex<float> const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  inline void slidingNormSqInvr(float const * const magsq,
+      float const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  // Overloaded version that does not remove the mean
+  inline void slidingNormSqInvr(float const * const magsq, const int len,
+      const int win, float * const out);
+
+  // Same as slidingNormSqInvr but computes an inverse square root for
+  // normalizing magnitude or vs. magnitude squared  
+  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
+      const int len, const int win, const double mscale, float * const out);
+  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
+      const int win, const double mscale, float * const out);  
+  // Overloaded version that does not remove the mean
+  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out);
+  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
+      const int win, float * const out);
+  
+  // Same as above but assumes the magnitude squared of the input was
+  // pre-computed externally
+  inline void slidingNormSqInvrSqrt(float const * const magsq,
+      complex<float> const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  inline void slidingNormSqInvrSqrt(float const * const magsq,
+      float const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  // Overloaded version that does not remove the mean
+  inline void slidingNormSqInvrSqrt(float const * const magsq, const int len,
+      const int win, float * const out);
+  
+  
   // Convert a normalized correlation quality metric to an SNR approximation by
   // computing in[i]/max(1-in[i], eps) using a fast reciprocal approximation
   //    in = data to convert
@@ -3815,6 +3917,446 @@ namespace EVM
       out[i] = val;
     }
     return;
+  }
+
+  // Index of first element > thresh
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline int firstGreater(float const * const in, const int len,
+      const float thresh)
+  {
+    if(len<=0) return len;
+    __m512 ld0, ld1, ld2, ld3, ld4, ld5, ld6, ld7, mx;
+    __mmask16 gt;
+    uint64_t gtLo, gtHi;
+    const __m512 th = _mm512_set1_ps(thresh);
+    int i = 0;
+    if(len > 127)
+    {
+      // from a start that isn't on a 64-byte boundary every register load
+      // would span two cache lines, which is much slower once the buffer is
+      // past L1: check the first register, then go on from the next boundary
+      const int misalign = (reinterpret_cast<uintptr_t>(in) >> 2) & 15;
+      if(misalign)
+      {
+        gt = _mm512_cmp_ps_mask(_mm512_loadu_ps(in), th, _CMP_GT_OQ);
+        if(gt) return __builtin_ctz(gt);
+        i = 16 - misalign;
+      }
+      // process 8 registers (128 elements) per pass: the first is compared
+      // with thresh and the other 7 go into a running max that starts at
+      // thresh, which is compared once.  The compares and the max can run on
+      // different ports, so this keeps both busy.  The running max is the
+      // second operand of max_ps, which returns it for a NaN, so a NaN
+      // element is skipped
+      for(; i<len-127; i+=128)
+      {
+        ld0 = _mm512_loadu_ps(&in[i]);
+        ld1 = _mm512_loadu_ps(&in[i+16]);
+        ld2 = _mm512_loadu_ps(&in[i+32]);
+        ld3 = _mm512_loadu_ps(&in[i+48]);
+        ld4 = _mm512_loadu_ps(&in[i+64]);
+        ld5 = _mm512_loadu_ps(&in[i+80]);
+        ld6 = _mm512_loadu_ps(&in[i+96]);
+        ld7 = _mm512_loadu_ps(&in[i+112]);
+        mx = _mm512_max_ps(ld7, th);
+        mx = _mm512_max_ps(ld6, mx);
+        mx = _mm512_max_ps(ld5, mx);
+        mx = _mm512_max_ps(ld4, mx);
+        mx = _mm512_max_ps(ld3, mx);
+        mx = _mm512_max_ps(ld2, mx);
+        mx = _mm512_max_ps(ld1, mx);
+        gt = _mm512_cmp_ps_mask(ld0, th, _CMP_GT_OQ);
+        if(!_mm512_kortestz(gt, _mm512_cmp_ps_mask(mx, th, _CMP_GT_OQ)))
+        {
+          // an element > thresh is in this pass, find the first from the
+          // compares of every register (bit k is element i+k)
+          gtLo = uint64_t(gt) |
+              uint64_t(_mm512_cmp_ps_mask(ld1, th, _CMP_GT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld2, th, _CMP_GT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld3, th, _CMP_GT_OQ)) << 48;
+          if(gtLo) return i + __builtin_ctzll(gtLo);
+          gtHi = uint64_t(_mm512_cmp_ps_mask(ld4, th, _CMP_GT_OQ)) |
+              uint64_t(_mm512_cmp_ps_mask(ld5, th, _CMP_GT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld6, th, _CMP_GT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld7, th, _CMP_GT_OQ)) << 48;
+          return i + 64 + __builtin_ctzll(gtHi);
+        }
+      }
+      // the last 1-127 elements: take the last 128 elements in the same way
+      // (the ones before i are already known to be <= thresh)
+      if(i < len)
+      {
+        i = len - 128;
+        ld0 = _mm512_loadu_ps(&in[i]);
+        ld1 = _mm512_loadu_ps(&in[i+16]);
+        ld2 = _mm512_loadu_ps(&in[i+32]);
+        ld3 = _mm512_loadu_ps(&in[i+48]);
+        ld4 = _mm512_loadu_ps(&in[i+64]);
+        ld5 = _mm512_loadu_ps(&in[i+80]);
+        ld6 = _mm512_loadu_ps(&in[i+96]);
+        ld7 = _mm512_loadu_ps(&in[i+112]);
+        mx = _mm512_max_ps(ld7, th);
+        mx = _mm512_max_ps(ld6, mx);
+        mx = _mm512_max_ps(ld5, mx);
+        mx = _mm512_max_ps(ld4, mx);
+        mx = _mm512_max_ps(ld3, mx);
+        mx = _mm512_max_ps(ld2, mx);
+        mx = _mm512_max_ps(ld1, mx);
+        gt = _mm512_cmp_ps_mask(ld0, th, _CMP_GT_OQ);
+        if(!_mm512_kortestz(gt, _mm512_cmp_ps_mask(mx, th, _CMP_GT_OQ)))
+        {
+          // an element > thresh is in this pass, find the first from the
+          // compares of every register (bit k is element i+k)
+          gtLo = uint64_t(gt) |
+              uint64_t(_mm512_cmp_ps_mask(ld1, th, _CMP_GT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld2, th, _CMP_GT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld3, th, _CMP_GT_OQ)) << 48;
+          if(gtLo) return i + __builtin_ctzll(gtLo);
+          gtHi = uint64_t(_mm512_cmp_ps_mask(ld4, th, _CMP_GT_OQ)) |
+              uint64_t(_mm512_cmp_ps_mask(ld5, th, _CMP_GT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld6, th, _CMP_GT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld7, th, _CMP_GT_OQ)) << 48;
+          return i + 64 + __builtin_ctzll(gtHi);
+        }
+      }
+      return len;
+    }
+    // up to 7 full registers
+    for(; i<len-15; i+=16)
+    {
+      gt = _mm512_cmp_ps_mask(_mm512_loadu_ps(&in[i]), th, _CMP_GT_OQ);
+      if(gt) return i + __builtin_ctz(gt);
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      gt = _mm512_mask_cmp_ps_mask(mk, _mm512_maskz_loadu_ps(mk, &in[i]),
+          th, _CMP_GT_OQ);
+      if(gt) return i + __builtin_ctz(gt);
+    }
+    return len;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline int firstGreater(float const * const in, const int len,
+      const float thresh)
+  {
+    if(len<=0) return len;
+    __m256 gt0, gt1, gt2, gt3;
+    unsigned int gt;
+    const __m256 th = _mm256_set1_ps(thresh);
+    int i = 0;
+    if(len > 31)
+    {
+      // from a start that isn't on a 32-byte boundary every other register
+      // load would span two cache lines: check the first register, then go
+      // on from the next boundary
+      const int misalign = (reinterpret_cast<uintptr_t>(in) >> 2) & 7;
+      if(misalign)
+      {
+        gt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(in), th,
+            _CMP_GT_OQ));
+        if(gt) return __builtin_ctz(gt);
+        i = 8 - misalign;
+      }
+      // process 4 registers (32 elements) per pass, the compares are or'ed
+      // together and tested once
+      for(; i<len-31; i+=32)
+      {
+        gt0 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th, _CMP_GT_OQ);
+        gt1 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+8]), th, _CMP_GT_OQ);
+        gt2 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+16]), th, _CMP_GT_OQ);
+        gt3 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+24]), th, _CMP_GT_OQ);
+        if(_mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(gt0, gt1),
+            _mm256_or_ps(gt2, gt3))))
+        {
+          // an element > thresh is in this pass, find the first from the
+          // sign bits of the compares (bit k is element i+k)
+          gt = _mm256_movemask_ps(gt0) |
+              unsigned(_mm256_movemask_ps(gt1)) << 8 |
+              unsigned(_mm256_movemask_ps(gt2)) << 16 |
+              unsigned(_mm256_movemask_ps(gt3)) << 24;
+          return i + __builtin_ctz(gt);
+        }
+      }
+      // the last 1-31 elements: take the last 32 elements in the same way
+      // (the ones before i are already known to be <= thresh)
+      if(i < len)
+      {
+        i = len - 32;
+        gt0 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th, _CMP_GT_OQ);
+        gt1 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+8]), th, _CMP_GT_OQ);
+        gt2 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+16]), th, _CMP_GT_OQ);
+        gt3 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+24]), th, _CMP_GT_OQ);
+        if(_mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(gt0, gt1),
+            _mm256_or_ps(gt2, gt3))))
+        {
+          // an element > thresh is in this pass, find the first from the
+          // sign bits of the compares (bit k is element i+k)
+          gt = _mm256_movemask_ps(gt0) |
+              unsigned(_mm256_movemask_ps(gt1)) << 8 |
+              unsigned(_mm256_movemask_ps(gt2)) << 16 |
+              unsigned(_mm256_movemask_ps(gt3)) << 24;
+          return i + __builtin_ctz(gt);
+        }
+      }
+      return len;
+    }
+    // up to 3 full registers
+    for(; i<len-7; i+=8)
+    {
+      gt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th,
+          _CMP_GT_OQ));
+      if(gt) return i + __builtin_ctz(gt);
+    }
+    // handle remaining elements (note len&7 == len%8), maskload sets the
+    // unused elements to 0, which may compare > thresh, so their bits are
+    // cleared
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      gt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_maskload_ps(&in[i], msk),
+          th, _CMP_GT_OQ)) & ((1u << rem) - 1);
+      if(gt) return i + __builtin_ctz(gt);
+    }
+    return len;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline int firstGreater(float const * const in, const int len,
+      const float thresh)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      if(in[i] > thresh) return i;
+    }
+    return len;
+  }
+  
+  // index of first element < thresh
+  #if !defined(DISABLE_AVX512) // AVX512 
+  __attribute__((__target__("avx512f")))
+  inline int firstLess(float const * const in, const int len,
+      const float thresh)
+  {
+    if(len<=0) return len;
+    __m512 ld0, ld1, ld2, ld3, ld4, ld5, ld6, ld7, mn;
+    __mmask16 lt;
+    uint64_t ltLo, ltHi;
+    const __m512 th = _mm512_set1_ps(thresh);
+    int i = 0;
+    if(len > 127)
+    {
+      // from a start that isn't on a 64-byte boundary every register load
+      // would span two cache lines, which is much slower once the buffer is
+      // past L1: check the first register, then go on from the next boundary
+      const int misalign = (reinterpret_cast<uintptr_t>(in) >> 2) & 15;
+      if(misalign)
+      {
+        lt = _mm512_cmp_ps_mask(_mm512_loadu_ps(in), th, _CMP_LT_OQ);
+        if(lt) return __builtin_ctz(lt);
+        i = 16 - misalign;
+      }
+      // process 8 registers (128 elements) per pass: the first is compared
+      // with thresh and the other 7 go into a running min that starts at
+      // thresh, which is compared once.  The compares and the min can run on
+      // different ports, so this keeps both busy.  The running min is the
+      // second operand of min_ps, which returns it for a NaN, so a NaN
+      // element is skipped
+      for(; i<len-127; i+=128)
+      {
+        ld0 = _mm512_loadu_ps(&in[i]);
+        ld1 = _mm512_loadu_ps(&in[i+16]);
+        ld2 = _mm512_loadu_ps(&in[i+32]);
+        ld3 = _mm512_loadu_ps(&in[i+48]);
+        ld4 = _mm512_loadu_ps(&in[i+64]);
+        ld5 = _mm512_loadu_ps(&in[i+80]);
+        ld6 = _mm512_loadu_ps(&in[i+96]);
+        ld7 = _mm512_loadu_ps(&in[i+112]);
+        mn = _mm512_min_ps(ld7, th);
+        mn = _mm512_min_ps(ld6, mn);
+        mn = _mm512_min_ps(ld5, mn);
+        mn = _mm512_min_ps(ld4, mn);
+        mn = _mm512_min_ps(ld3, mn);
+        mn = _mm512_min_ps(ld2, mn);
+        mn = _mm512_min_ps(ld1, mn);
+        lt = _mm512_cmp_ps_mask(ld0, th, _CMP_LT_OQ);
+        if(!_mm512_kortestz(lt, _mm512_cmp_ps_mask(mn, th, _CMP_LT_OQ)))
+        {
+          // an element < thresh is in this pass, find the first from the
+          // compares of every register (bit k is element i+k)
+          ltLo = uint64_t(lt) |
+              uint64_t(_mm512_cmp_ps_mask(ld1, th, _CMP_LT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld2, th, _CMP_LT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld3, th, _CMP_LT_OQ)) << 48;
+          if(ltLo) return i + __builtin_ctzll(ltLo);
+          ltHi = uint64_t(_mm512_cmp_ps_mask(ld4, th, _CMP_LT_OQ)) |
+              uint64_t(_mm512_cmp_ps_mask(ld5, th, _CMP_LT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld6, th, _CMP_LT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld7, th, _CMP_LT_OQ)) << 48;
+          return i + 64 + __builtin_ctzll(ltHi);
+        }
+      }
+      // the last 1-127 elements: take the last 128 elements in the same way
+      // (the ones before i are already known to be >= thresh)
+      if(i < len)
+      {
+        i = len - 128;
+        ld0 = _mm512_loadu_ps(&in[i]);
+        ld1 = _mm512_loadu_ps(&in[i+16]);
+        ld2 = _mm512_loadu_ps(&in[i+32]);
+        ld3 = _mm512_loadu_ps(&in[i+48]);
+        ld4 = _mm512_loadu_ps(&in[i+64]);
+        ld5 = _mm512_loadu_ps(&in[i+80]);
+        ld6 = _mm512_loadu_ps(&in[i+96]);
+        ld7 = _mm512_loadu_ps(&in[i+112]);
+        mn = _mm512_min_ps(ld7, th);
+        mn = _mm512_min_ps(ld6, mn);
+        mn = _mm512_min_ps(ld5, mn);
+        mn = _mm512_min_ps(ld4, mn);
+        mn = _mm512_min_ps(ld3, mn);
+        mn = _mm512_min_ps(ld2, mn);
+        mn = _mm512_min_ps(ld1, mn);
+        lt = _mm512_cmp_ps_mask(ld0, th, _CMP_LT_OQ);
+        if(!_mm512_kortestz(lt, _mm512_cmp_ps_mask(mn, th, _CMP_LT_OQ)))
+        {
+          // an element < thresh is in this pass, find the first from the
+          // compares of every register (bit k is element i+k)
+          ltLo = uint64_t(lt) |
+              uint64_t(_mm512_cmp_ps_mask(ld1, th, _CMP_LT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld2, th, _CMP_LT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld3, th, _CMP_LT_OQ)) << 48;
+          if(ltLo) return i + __builtin_ctzll(ltLo);
+          ltHi = uint64_t(_mm512_cmp_ps_mask(ld4, th, _CMP_LT_OQ)) |
+              uint64_t(_mm512_cmp_ps_mask(ld5, th, _CMP_LT_OQ)) << 16 |
+              uint64_t(_mm512_cmp_ps_mask(ld6, th, _CMP_LT_OQ)) << 32 |
+              uint64_t(_mm512_cmp_ps_mask(ld7, th, _CMP_LT_OQ)) << 48;
+          return i + 64 + __builtin_ctzll(ltHi);
+        }
+      }
+      return len;
+    }
+    // up to 7 full registers
+    for(; i<len-15; i+=16)
+    {
+      lt = _mm512_cmp_ps_mask(_mm512_loadu_ps(&in[i]), th, _CMP_LT_OQ);
+      if(lt) return i + __builtin_ctz(lt);
+    }
+    // handle remaining elements (note len&15 == len%16)
+    const int rem = len&15;
+    if(rem)
+    {
+      const __mmask16 mk = mask16(rem);
+      lt = _mm512_mask_cmp_ps_mask(mk, _mm512_maskz_loadu_ps(mk, &in[i]),
+          th, _CMP_LT_OQ);
+      if(lt) return i + __builtin_ctz(lt);
+    }
+    return len;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX) // AVX 
+  __attribute__((__target__("avx")))
+  inline int firstLess(float const * const in, const int len,
+      const float thresh)
+  {
+    if(len<=0) return len;
+    __m256 lt0, lt1, lt2, lt3;
+    unsigned int lt;
+    const __m256 th = _mm256_set1_ps(thresh);
+    int i = 0;
+    if(len > 31)
+    {
+      // from a start that isn't on a 32-byte boundary every other register
+      // load would span two cache lines: check the first register, then go
+      // on from the next boundary
+      const int misalign = (reinterpret_cast<uintptr_t>(in) >> 2) & 7;
+      if(misalign)
+      {
+        lt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(in), th,
+            _CMP_LT_OQ));
+        if(lt) return __builtin_ctz(lt);
+        i = 8 - misalign;
+      }
+      // process 4 registers (32 elements) per pass, the compares are or'ed
+      // together and tested once
+      for(; i<len-31; i+=32)
+      {
+        lt0 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th, _CMP_LT_OQ);
+        lt1 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+8]), th, _CMP_LT_OQ);
+        lt2 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+16]), th, _CMP_LT_OQ);
+        lt3 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+24]), th, _CMP_LT_OQ);
+        if(_mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(lt0, lt1),
+            _mm256_or_ps(lt2, lt3))))
+        {
+          // an element < thresh is in this pass, find the first from the
+          // sign bits of the compares (bit k is element i+k)
+          lt = _mm256_movemask_ps(lt0) |
+              unsigned(_mm256_movemask_ps(lt1)) << 8 |
+              unsigned(_mm256_movemask_ps(lt2)) << 16 |
+              unsigned(_mm256_movemask_ps(lt3)) << 24;
+          return i + __builtin_ctz(lt);
+        }
+      }
+      // the last 1-31 elements: take the last 32 elements in the same way
+      // (the ones before i are already known to be >= thresh)
+      if(i < len)
+      {
+        i = len - 32;
+        lt0 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th, _CMP_LT_OQ);
+        lt1 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+8]), th, _CMP_LT_OQ);
+        lt2 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+16]), th, _CMP_LT_OQ);
+        lt3 = _mm256_cmp_ps(_mm256_loadu_ps(&in[i+24]), th, _CMP_LT_OQ);
+        if(_mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(lt0, lt1),
+            _mm256_or_ps(lt2, lt3))))
+        {
+          // an element < thresh is in this pass, find the first from the
+          // sign bits of the compares (bit k is element i+k)
+          lt = _mm256_movemask_ps(lt0) |
+              unsigned(_mm256_movemask_ps(lt1)) << 8 |
+              unsigned(_mm256_movemask_ps(lt2)) << 16 |
+              unsigned(_mm256_movemask_ps(lt3)) << 24;
+          return i + __builtin_ctz(lt);
+        }
+      }
+      return len;
+    }
+    // up to 3 full registers
+    for(; i<len-7; i+=8)
+    {
+      lt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(&in[i]), th,
+          _CMP_LT_OQ));
+      if(lt) return i + __builtin_ctz(lt);
+    }
+    // handle remaining elements (note len&7 == len%8), maskload sets the
+    // unused elements to 0, which may compare < thresh, so their bits are
+    // cleared
+    const int rem = len&7;
+    if(rem)
+    {
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[rem]));
+      lt = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_maskload_ps(&in[i], msk),
+          th, _CMP_LT_OQ)) & ((1u << rem) - 1);
+      if(lt) return i + __builtin_ctz(lt);
+    }
+    return len;
+  }
+  #endif // end AVX 
+  __attribute__((__target__("default"))) // default
+  inline int firstLess(float const * const in, const int len,
+      const float thresh)
+  {
+    for(int i=0; i<len; ++i)
+    {
+      if(in[i] < thresh) return i;
+    }
+    return len;
   }
 
   // Replace values of in1 with in2 if in1 < thresh
@@ -40873,6 +41415,73 @@ namespace EVM
     meanStddevSum(in, len, out, initMean, initVar, expCoeff, 1.0f, 0.0f);
   }
   
+  // normalization for magnitude squared, complex data, with mean removal
+  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
+      const int win, const double mscale, float * const out);
+  
+  // normalization for magnitude squared, real data, with mean removal
+  inline void slidingNormSqInvr(float const * const in, const int len,
+      const int win, const double mscale, float * const out);
+  
+  // normalization for magnitude squared, complex data, without mean removal
+  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
+      const int win, float * const out);
+  
+  // normalization for magnitude squared, real data, without mean removal
+  inline void slidingNormSqInvr(float const * const in, const int len,
+      const int win, float * const out);
+  
+  // normalization for magnitude squared, complex data with pre-computed mag sq
+  // and mean removal
+  inline void slidingNormSqInvr(float const * const magsq,
+      complex<float> const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  
+  // normalization for magnitude squared, real data with pre-computed mag sq
+  // and mean removal
+  inline void slidingNormSqInvr(float const * const magsq,
+      float const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  
+  // normalization for magnitude squared, real or complex data with
+  // pre-computed mag sq, without mean removal
+  inline void slidingNormSqInvr(float const * const magsq, const int len,
+      const int win, float * const out);
+
+  // normalization for magnitude, complex data, with mean removal
+  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
+      const int len, const int win, const double mscale, float * const out);
+  
+  // normalization for magnitude, real data, with mean removal
+  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
+      const int win, const double mscale, float * const out);
+  
+  // normalization for magnitude, complex data, without mean removal
+  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out);
+  
+  // normalization for magnitude, real data, without mean removal
+  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
+      const int win, float * const out);
+  
+  // normalization for magnitude, complex data with pre-computed mag sq
+  // and mean removal
+  inline void slidingNormSqInvrSqrt(float const * const magsq,
+      complex<float> const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  
+  // normalization for magnitude, real data with pre-computed mag sq
+  // and mean removal
+  inline void slidingNormSqInvrSqrt(float const * const magsq,
+      float const * const in, const int len, const int win,
+      const double mscale, float * const out);
+  
+  // normalization for magnitude, real or complex data with pre-computed
+  // mag sq, without mean removal
+  inline void slidingNormSqInvrSqrt(float const * const magsq, const int len,
+      const int win, float * const out);
+  
+
   // Compute in[i]/max(1-in[i], eps)
   #if !defined(DISABLE_AVX512) // AVX512 
   __attribute__((__target__("avx512f")))
