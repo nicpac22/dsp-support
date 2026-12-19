@@ -25,9 +25,9 @@
 // Description:
 //  Checks every GenFilter function against references computed independently
 //  in long double, over grids of tap counts (odd and even), windows, sample
-//  rates and cutoffs, rolloff factors and interpolation phases.  Each test
-//  reports PASS or FAIL; on failure the first few wrong values are printed
-//  with the parameters of the filter they come from.
+//  rates and cutoffs, rolloff factors and interpolation phases (-1 to 1).
+//  Each test reports PASS or FAIL; on failure the first few wrong values are
+//  printed with the parameters of the filter they come from.
 //
 //  The references are written from the definitions rather than from the
 //  header's code:
@@ -38,16 +38,19 @@
 //      highpass taps as the lowpass taps with alternating signs,
 //    - SRRC taps as the inverse Fourier transform of the square root of the
 //      raised cosine spectrum, integrated numerically, so the reference has
-//      no 0/0 where the closed form does (t = Ts/(4*beta)),
+//      no 0/0 where the closed form does (t = Ts/(4*beta)); the sample rates
+//      (and the interpolation bandwidth 1/7 with beta = 0.35) put taps on
+//      that point or a rounding error away from it,
 //    - interpolation filters from the documented delay rule, checked in turn
-//      by interpolating test tones with the documented dot-product index.
-//  Each filter is compared tap by tap, with the error measured against the
-//  largest tap of the reference filter.  Frequency responses check that the
-//  cutoffs land where the docs say (-6 dB for the windowed sinc filters,
-//  -3 dB for SRRC).
+//      by interpolating test tones with the documented dot-product index
+//      d = k-(taps-1-n).
+//  Each filter is compared tap by tap, within 2e-7 of the largest tap of the
+//  reference filter.  Frequency responses check that the cutoffs land where
+//  the docs say (-6 dB for the windowed sinc filters, -3 dB for SRRC).
 //
 //  Every layout of the interpolation filters (time-reversed, taps repeated,
-//  both) is compared, and invalid arguments must throw std::logic_error.
+//  both) is compared, and invalid arguments must throw std::logic_error
+//  itself, not a std::length_error from a vector allocation.
 //
 //  Exit status is 0 if every test passed, 1 otherwise.
 //
