@@ -111,6 +111,9 @@ static const double TOL_RCP   = 2.0e-3;   // bare reciprocal        (~2.9e-04)
 static const double TOL_CMP   = 0.0;      // comparison/selection   (exact)
 static const double TOL_TRIG  = 2.0e-6;   // sin/cos/atan2          (~8.1e-07)
 static const double TOL_EXPLOG = 6.0e-7;  // exp/log, 5 ulp         (~2.5e-07)
+// TOL_EXPLOG passes SVML's worst case (4 ulp with icpx's fast fp-model) but
+// catches a polynomial coefficient off by 0.2%, which TOL_TRIG would let
+// through.
 
 // Number of input buffers for signedAbsMin/signedAbsMax.
 static const int NBUF = 5;
@@ -2636,6 +2639,448 @@ static void checkFirst(const char* name, const bool greater, FEVM runEvm)
 
   printf("  %-34s %s  [%ld searches, exact", name, pass ? "PASS" : "FAIL",
          compared);
+  if(nbad) printf(", %d wrong", nbad);
+#if defined(__unix__)
+  if(nfault) printf(", %d faults", nfault);
+#endif
+  printf("]\n");
+  if(nbad > nshown)
+    printf("      ... %d further problems not shown\n", nbad - nshown);
+}
+
+//==============================================================================
+// Sliding window normalization test driver (slidingVarInv, slidingVarInvSqrt,
+// slidingNormSqInv, slidingNormSqInvSqrt)
+//
+//   runEvm(in, len, win, out, eps)  calls the EVM function
+//   invSqrt                         true for the InvSqrt functions
+//   removeMean                      true for slidingVarInv(Sqrt)
+//   TI                              complex<float> or float input
+//
+// Output i must be 1/max(V, eps) (1/sqrt(max(V, eps)) with invSqrt), with V
+// the variance times win of in[i] to in[i+win-1] (computed in long double
+// from the floats in two passes, the mean and then the sum of |in - mean|^2),
+// or the sum S of |in|^2 over the window without removeMean.
+// The functions round each |in|^2 to float (within 2^-23 of it, with or
+// without FMA) and keep the sums in double, so the bound, relative to the
+// expected value, is
+//     (2*S/V + 3)*2^-24 + 2^-50*n*Smax/V
+// with S the window's sum of |in|^2: the cancellation in S - |sum in|^2/win
+// scales the float |in|^2's error by S/V, and V, its square root and the
+// inverse are rounded to float (the square root halves the error carried
+// from V, so with invSqrt the bound is (S/V + 3)*2^-24 + 2^-51*n*Smax/V).
+// The last term covers the sums' own rounding: adding and subtracting floats
+// in double is exact unless a value is far smaller than the sum (n is the
+// number of elements the call has added so far, Smax its largest window sum).
+// Where that error, (2*S + 3*V)*2^-24 + 2^-50*n*Smax, is half of V or more
+// (with real data on a DC offset, two nearly equal values make V tiny next
+// to S), V may come out as 0 or below, and the output only has to be at
+// least the inverse of V plus that error (or of eps), and not NaN.
+// The data are noise, noise on a DC offset of 30 times its rms, a slow tone 30
+// times the noise, small noise with eps = 0.5 (so that most outputs are
+// 1/eps), constant runs (where V is 0 but the float |in|^2 may leave a
+// rounding error of either sign: those outputs only have to be positive and
+// not NaN), and bursts 80 dB above the noise with runs of zeros longer than a
+// window on both sides, and a burst at the start of the buffer (in the
+// first window, whose sums the SIMD versions compute in a separate loop)
+// followed by zeros (real data: the real parts of the same sets).  None has
+// real or imaginary parts near 0, so their sums
+// are exact if each element's float |in|^2 is the same when it enters and
+// when it leaves the window, and every all-zero window must give exactly
+// 1/eps (bit test; with invSqrt 1/sqrt(eps), a square root and a divide each
+// rounded once, as the functions compute it).
+// Each data set runs for windows 1 to 500 and every length up to 40 plus
+// longer ones (every remainder for 4- and 8-output registers), from 3 start
+// positions, out of place, in place (out on top of in) and, on unix-like
+// systems, with the input ending right before a PROT_NONE page.  The output
+// buffer is filled with a NaN sentinel matched by its bit pattern, so a write
+// past out[len-1] shows up, and len <= 0 or win <= 0 must write nothing.
+// Last, a NaN, an infinity (real or imaginary part) or a value whose |in|^2
+// overflows goes to every position at lengths 1 to 40: the outputs before the
+// first window that holds it must be right, and every later one NaN, except 0
+// while an overflowing value (or, without removeMean, an infinity) is in the
+// window (1/INF; with the mean removed an infinity gives INF - INF).
+//==============================================================================
+// 1/sqrt(v) as the functions compute it: the square root, then the divide,
+// each rounded to float (the empty asm keeps icpx from using an rsqrt)
+static float invSqrtF(const float v)
+{
+  float s = std::sqrt(v);
+  __asm__("" : "+x"(s));
+  return 1.0f/s;
+}
+
+// real and imaginary parts of a complex or real input value
+static float slRe(const complex<float> v) { return v.real(); }
+static float slRe(const float v) { return v; }
+static float slIm(const complex<float> v) { return v.imag(); }
+static float slIm(const float) { return 0.0f; }
+static void slSet(complex<float>& d, const complex<float> v) { d = v; }
+static void slSet(float& d, const complex<float> v) { d = v.real(); }
+
+template<class TI, class FEVM>
+static void checkSliding(const char* name, const bool invSqrt,
+                         const bool removeMean, FEVM runEvm)
+{
+  typedef complex<float> C;
+  // floats per input element
+  const int fpe = static_cast<int>(sizeof(TI)/sizeof(float));
+  ++gTests;
+  long   compared = 0;
+  int    nbad = 0, nshown = 0, nfault = 0;
+  double worst = 0.0; // worst error as a fraction of the bound
+  long nlost = 0;      // outputs whose V is lost in the float |in|^2 rounding
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const uint32_t sentinel = floatBits(nan);
+  std::mt19937 r(gRng());
+  std::normal_distribution<float> gauss(0.0f, static_cast<float>(M_SQRT1_2));
+  std::uniform_real_distribution<float> unif(0.0f, 1.0f);
+  const int wins[] = {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 100, 500};
+  std::vector<int> lens;
+  for(int n=1; n<=40; ++n) lens.push_back(n);
+  for(const int n : {63, 64, 65, 100, 257, 1000}) lens.push_back(n);
+  const int maxWin = 500, maxLen = 1000, maxOff = 5;
+  const int N = maxLen + maxWin + maxOff;
+
+  auto report = [&](const char* what, const int win, const int len,
+                    const int off, const int k, const float got,
+                    const double want)
+  {
+    ++nbad;
+    if(nshown < MAX_REPORT)
+    {
+      ++nshown;
+      printf("      %s: win=%d len=%d start=%d out[%d] = %.9g, want %.9g\n",
+             what, win, len, off, k, got, want);
+    }
+  };
+
+  // data sets
+  struct Set { std::vector<C> x; float eps; const char* name; };
+  std::vector<std::vector<TI> > xs;
+  std::vector<Set> sets(7);
+  for(auto& st : sets) { st.x.resize(N); st.eps = 1e-30f; }
+  sets[0].name = "noise";
+  sets[1].name = "noise + DC";
+  sets[2].name = "noise + slow tone";
+  sets[3].name = "small noise, eps 0.5";
+  sets[3].eps = 0.5f;
+  sets[4].name = "noise with constant runs";
+  sets[5].name = "bursts next to zeros";
+  sets[6].name = "burst at the start, zeros";
+  for(int k=0; k<N; ++k)
+  {
+    const C nz(gauss(r), gauss(r));
+    sets[0].x[k] = nz;
+    sets[1].x[k] = nz + C(30.0f, 0.0f);
+    const double ph = 2*M_PI*0.0003*k;
+    sets[2].x[k] = nz + C(static_cast<float>(30*std::cos(ph)),
+                          static_cast<float>(30*std::sin(ph)));
+    sets[3].x[k] = 0.05f*nz;
+    sets[4].x[k] = ((k/150)%2) ? C(0.3f, -0.7f) : nz;
+  }
+  // noise (120), zeros (520), a burst 80 dB stronger (150), zeros (520),
+  // repeated; the zero runs are longer than any window, and every real and
+  // imaginary part is +-0.35 to 1.05 (+-3500 to 10500 in the bursts), so all
+  // the sums are exact
+  for(int k=0; k<N; ++k)
+  {
+    const int ph = k%1310;
+    const float a = (ph >= 640 && ph < 790) ? 1e4f : 1.0f;
+    const float re = a*(0.35f + 0.7f*unif(r)), im = a*(0.35f + 0.7f*unif(r));
+    if((ph >= 120 && ph < 640) || ph >= 790) sets[5].x[k] = C(0.0f, 0.0f);
+    else sets[5].x[k] = C((r()&1) ? re : -re, (r()&1) ? im : -im);
+  }
+  // a burst in the first window (150), zeros (550), then noise: the first
+  // window's sums come from a separate loop in the SIMD versions, and its
+  // elements leave the window in the main loop, so each element's |in|^2 has
+  // to come out the same in both, or the burst leaves a residue that shows in
+  // the zero windows and the noise after them
+  for(int k=0; k<N; ++k)
+  {
+    const float a = (k < 150) ? 1e4f : 1.0f;
+    const float re = a*(0.35f + 0.7f*unif(r)), im = a*(0.35f + 0.7f*unif(r));
+    if(k >= 150 && k < 700) sets[6].x[k] = C(0.0f, 0.0f);
+    else sets[6].x[k] = C((r()&1) ? re : -re, (r()&1) ? im : -im);
+  }
+
+  // the input values of each set
+  for(const Set& st : sets)
+  {
+    xs.emplace_back(N);
+    for(int k=0; k<N; ++k) slSet(xs.back()[k], st.x[k]);
+  }
+
+  std::vector<float> out(N + GUARD);
+  std::vector<TI> buf(N + GUARD);
+#if defined(__unix__)
+  GuardedBuf guard(2*N);
+#endif
+  for(size_t si=0; si<sets.size(); ++si)
+  {
+    const Set& st = sets[si];
+    const std::vector<TI>& x = xs[si];
+    for(const int win : wins)
+    {
+      // exact window sums: S = sum |x|^2, V = sum |x - mean|^2 (or S)
+      const int nw = N - win + 1;
+      std::vector<long double> S(nw), V(nw);
+      std::vector<char> zero(nw), cnst(nw);
+      for(int p=0; p<nw; ++p)
+      {
+        long double mr = 0, mi = 0, s = 0;
+        bool allZero = true, allSame = true;
+        for(int k=p; k<p+win; ++k)
+        {
+          mr += slRe(x[k]);
+          mi += slIm(x[k]);
+          s += static_cast<long double>(slRe(x[k]))*slRe(x[k]) +
+               static_cast<long double>(slIm(x[k]))*slIm(x[k]);
+          allZero = allZero && slRe(x[k]) == 0.0f && slIm(x[k]) == 0.0f;
+          allSame = allSame && x[k] == x[p];
+        }
+        mr /= win;
+        mi /= win;
+        long double v = 0;
+        for(int k=p; k<p+win; ++k)
+        {
+          const long double dr = slRe(x[k]) - mr;
+          const long double di = slIm(x[k]) - mi;
+          v += dr*dr + di*di;
+        }
+        S[p] = s;
+        V[p] = removeMean ? v : s;
+        zero[p] = allZero;
+        // a constant window's variance is 0 up to the float |in|^2 rounding
+        cnst[p] = removeMean && allSame && !allZero;
+      }
+      for(int off=0; off<=maxOff; off+=(off ? 4 : 1)) // starts 0, 1, 5
+      {
+        for(const int len : lens)
+        {
+          if(off + len > nw) continue;
+          for(int mode=0; mode<3; ++mode)
+          {
+            TI const * in = &x[off];
+            float* o = out.data();
+            if(mode == 1) // in place: out on top of a copy of the input
+            {
+              std::copy(x.begin() + off, x.begin() + off + len+win-1,
+                        buf.begin());
+              in = buf.data();
+              o = reinterpret_cast<float*>(buf.data());
+              for(int k=fpe*(len+win-1); k<fpe*N; ++k)
+                reinterpret_cast<float*>(buf.data())[k] = nan;
+            }
+#if defined(__unix__)
+            else if(mode == 2) // input right before an inaccessible page
+            {
+              TI* const g = reinterpret_cast<TI*>(guard.end) - (len+win-1);
+              std::copy(x.begin() + off, x.begin() + off + len+win-1, g);
+              in = g;
+            }
+#else
+            else if(mode == 2) continue;
+#endif
+            if(mode != 1) std::fill(out.begin(), out.end(), nan);
+            if(filtRunGuarded([&]{ runEvm(in, len, win, o, st.eps); }))
+            {
+              ++nfault;
+              report("read past the end of the input (fault)", win, len, off,
+                     0, 0.0f, 0.0);
+              continue;
+            }
+            long double smax = 0;
+            for(int k=0; k<len; ++k)
+            {
+              const int p = off + k;
+              smax = std::max(smax, S[p]);
+              const float got = o[k];
+              ++compared;
+              if(zero[p])
+              {
+                const float want = invSqrt ? invSqrtF(st.eps) : 1.0f/st.eps;
+                if(floatBits(got) != floatBits(want))
+                  report(st.name, win, len, off, k, got, want);
+                continue;
+              }
+              if(cnst[p])
+              {
+                if(bitsNan(got) || !(got > 0.0f))
+                  report(st.name, win, len, off, k, got, 1.0/st.eps);
+                continue;
+              }
+              // V's own error bound: where it is half of V or more (two
+              // nearly equal real values on a DC offset, say), the float
+              // |in|^2 can leave V at 0 or below, and the output only has to
+              // be at least the inverse of the largest divisor it allows
+              const long double eV = (2*S[p] + 3*V[p])*0x1p-24 +
+                  0x1p-50*(off+k+win)*smax;
+              if(eV >= 0.5L*V[p])
+              {
+                ++nlost;
+                long double lo = std::max(V[p] + eV,
+                    static_cast<long double>(st.eps));
+                if(invSqrt) lo = std::sqrt(lo);
+                if(bitsNan(got) || !(got*lo >= 1 - 0x1p-20))
+                  report(st.name, win, len, off, k, got,
+                         static_cast<double>(1/lo));
+                continue;
+              }
+              long double v = std::max(V[p],
+                  static_cast<long double>(st.eps));
+              if(invSqrt) v = std::sqrt(v);
+              const double bound = invSqrt ?
+                  (S[p]/V[p] + 3)*0x1p-24 + 0x1p-51*(off+k+win)*smax/V[p] :
+                  (2*S[p]/V[p] + 3)*0x1p-24 + 0x1p-50*(off+k+win)*smax/V[p];
+              const double err = std::fabs(static_cast<double>(got*v - 1));
+              if(bitsNan(got) || !(err <= bound))
+                report(st.name, win, len, off, k, got,
+                       static_cast<double>(1/v));
+              else
+                worst = std::max(worst, err/bound);
+            }
+            // in place, the input floats past out[len-1] must be as they were
+            if(mode == 1)
+            {
+              const float* const src =
+                  reinterpret_cast<const float*>(&x[off]);
+              const float* const b = reinterpret_cast<const float*>(buf.data());
+              for(int k=len; k<fpe*(len+win-1); ++k)
+              {
+                if(floatBits(b[k]) != floatBits(src[k]))
+                {
+                  report("stray write over the input", win, len, off, k, b[k],
+                         src[k]);
+                  break;
+                }
+              }
+            }
+            // nothing past out[len-1] (in place: past the input's floats)
+            const int from = (mode == 1) ? fpe*(len+win-1) : len;
+            const float* const o2 = (mode == 1) ?
+                reinterpret_cast<float*>(buf.data()) : out.data();
+            const int to = (mode == 1) ? fpe*N : N + GUARD;
+            for(int k=std::max(from, len); k<to; ++k)
+            {
+              if(floatBits(o2[k]) != sentinel)
+              {
+                report("stray write", win, len, off, k, o2[k], nan);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // len <= 0 or win <= 0: no-op
+  for(const int len : {0, -1, -1000, 5})
+  {
+    for(const int win : {0, -1, 4})
+    {
+      if(len > 0 && win > 0) continue;
+      std::fill(out.begin(), out.end(), nan);
+      runEvm(xs[0].data(), len, win, out.data(), 1e-30f);
+      for(int k=0; k<N+GUARD; ++k)
+      {
+        if(floatBits(out[k]) != sentinel)
+        {
+          report("write for len <= 0 or win <= 0", win, len, 0, k, out[k],
+                 nan);
+          break;
+        }
+      }
+    }
+  }
+
+  // special values at every position: NaN, +-INF, INF imaginary part, and a
+  // value whose |in|^2 overflows (kind 0 = NaN, 1 = infinity, 2 = overflow;
+  // real data skip the imaginary infinity)
+  const float inf = std::numeric_limits<float>::infinity();
+  const C specials[] = {C(nan, 0.5f), C(inf, 0.5f), C(-inf, 0.5f),
+                        C(0.5f, inf), C(3e19f, 0.5f)};
+  const int kinds[] = {0, 1, 1, 1, 2};
+  for(const int win : {1, 2, 5, 8, 17})
+  {
+    for(int len=1; len<=40; ++len)
+    {
+      for(int pos=0; pos<len+win-1; ++pos)
+      {
+        for(int sv=0; sv<5; ++sv)
+        {
+          if(fpe == 1 && sv == 3) continue;
+          std::vector<TI> x(xs[0].begin(), xs[0].begin() + len+win-1);
+          slSet(x[pos], specials[sv]);
+          std::fill(out.begin(), out.end(), nan);
+          runEvm(x.data(), len, win, out.data(), 1e-30f);
+          for(int k=0; k<len; ++k)
+          {
+            ++compared;
+            const float got = out[k];
+            if(k + win - 1 < pos) // before the first window that holds it
+            {
+              // the exact value as above (noise: S/V is small)
+              long double mr = 0, mi = 0, s = 0, v = 0;
+              for(int j=k; j<k+win; ++j)
+              {
+                mr += slRe(x[j]); mi += slIm(x[j]);
+                s += static_cast<long double>(slRe(x[j]))*slRe(x[j]) +
+                     static_cast<long double>(slIm(x[j]))*slIm(x[j]);
+              }
+              mr /= win; mi /= win;
+              for(int j=k; j<k+win; ++j)
+              {
+                const long double dr = slRe(x[j]) - mr;
+                const long double di = slIm(x[j]) - mi;
+                v += dr*dr + di*di;
+              }
+              if(!removeMean) v = s;
+              // V = 0 up to the float |in|^2 rounding
+              else if(win == 1) continue;
+              // as above, V may be lost in the float |in|^2's rounding
+              const long double eV = (2*s + 3*v)*0x1p-24 + 0x1p-50*(k+win)*s;
+              if(eV >= 0.5L*v)
+              {
+                ++nlost;
+                long double lo = std::max(v + eV, 1e-30L);
+                if(invSqrt) lo = std::sqrt(lo);
+                if(bitsNan(got) || !(got*lo >= 1 - 0x1p-20))
+                  report("before a special value", win, len, pos, k, got,
+                         static_cast<double>(1/lo));
+                continue;
+              }
+              const double bound = invSqrt ?
+                  (s/v + 3)*0x1p-24 + 0x1p-51*(k+win)*s/v :
+                  (2*s/v + 3)*0x1p-24 + 0x1p-50*(k+win)*s/v;
+              const long double div = invSqrt ? std::sqrt(v) : v;
+              if(bitsNan(got) || !(std::fabs(static_cast<double>(got*div - 1))
+                                   <= bound))
+                report("before a special value", win, len, pos, k, got,
+                       static_cast<double>(1/div));
+            }
+            // the overflowing value (or an infinity without the mean) is
+            // inside the window: |in|^2 is INF there and V or S is INF
+            else if((kinds[sv] == 2 || (kinds[sv] == 1 && !removeMean)) &&
+                    k <= pos)
+            {
+              if(!bitsZero(got))
+                report("INF |in|^2 in the window", win, len, pos, k, got, 0.0);
+            }
+            else if(!bitsNan(got))
+              report("after a NaN/INF/overflow", win, len, pos, k, got, nan);
+          }
+        }
+      }
+    }
+  }
+
+  const bool pass = (nbad == 0);
+  if(!pass) ++gFailed;
+  printf("  %-34s %s  [%ld values, worst %.3f of bound, zero windows exact",
+         name, pass ? "PASS" : "FAIL", compared, worst);
+  if(nlost) printf(", %ld with V lost in rounding", nlost);
   if(nbad) printf(", %d wrong", nbad);
 #if defined(__unix__)
   if(nfault) printf(", %d faults", nfault);
@@ -6624,6 +7069,33 @@ int main(int argc, char** argv)
     checkMeanStddev("meanStddevSum scale = 1, eps = 0", true, 1.0f, true,
       [](const float* a, int n, float* o1, float*, float& m, float& v,
          float c, float, float) { EVM::meanStddevSum(a, n, o1, m, v, c); });
+
+    // sliding window normalizations: the variance times win, or the sum of
+    // |in|^2, inverted (and the inverse square roots)
+    checkSliding<C>("slidingVarInv(complex)", false, true,
+      [](const C* a, int n, int w, float* o, float e)
+        { EVM::slidingVarInv(a, n, w, o, e); });
+    checkSliding<C>("slidingVarInvSqrt(complex)", true, true,
+      [](const C* a, int n, int w, float* o, float e)
+        { EVM::slidingVarInvSqrt(a, n, w, o, e); });
+    checkSliding<float>("slidingVarInv(float)", false, true,
+      [](const float* a, int n, int w, float* o, float e)
+        { EVM::slidingVarInv(a, n, w, o, e); });
+    checkSliding<float>("slidingVarInvSqrt(float)", true, true,
+      [](const float* a, int n, int w, float* o, float e)
+        { EVM::slidingVarInvSqrt(a, n, w, o, e); });
+    checkSliding<C>("slidingNormSqInv(complex)", false, false,
+      [](const C* a, int n, int w, float* o, float e)
+        { EVM::slidingNormSqInv(a, n, w, o, e); });
+    checkSliding<C>("slidingNormSqInvSqrt(complex)", true, false,
+      [](const C* a, int n, int w, float* o, float e)
+        { EVM::slidingNormSqInvSqrt(a, n, w, o, e); });
+    checkSliding<float>("slidingNormSqInv(float)", false, false,
+      [](const float* a, int n, int w, float* o, float e)
+        { EVM::slidingNormSqInv(a, n, w, o, e); });
+    checkSliding<float>("slidingNormSqInvSqrt(float)", true, false,
+      [](const float* a, int n, int w, float* o, float e)
+        { EVM::slidingNormSqInvSqrt(a, n, w, o, e); });
 
     // the eps = 0 overload runs on 0.5*gAf, in [-1, 1), so 1-in stays above
     // 0 (in[k]/(1-in[k]) up to about 1.7e7)

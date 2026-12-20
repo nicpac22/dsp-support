@@ -378,39 +378,56 @@
 //        deviation on each sample, with standard deviation multiplied by a
 //        constant (mean+K*stddev), intended for computing thresholds on a
 //        per-sample basis based on number of standard deviations above the mean 
-//    slidingNormSqInvr = compute a buffer of normalization values by summing
+//    slidingVarInv = compute a buffer of normalization values by computing
+//        the variance times the window length over a sliding window then
+//        taking the inverse (same as slidingNormSqInv but with mean removal
+//        before computing magnitude squared)
+//    slidingNormSqInv = compute a buffer of normalization values by summing
 //        the magnitude squared over a sliding window then taking the inverse
-//        using a fast reciprocal approximation, either with or without mean
-//        removal
-//    slidingNormSqInvrSqrt = compute a buffer of normalization values by
+//        (same as slidingVarInv but without mean removal)
+//    slidingVarInvSqrt = compute a buffer of normalization values by computing
+//        the variance times the window length over a sliding window then
+//        taking the inverse square root (same as slidingNormSqInvSqrt but
+//        with mean removal before computing magnitude squared)
+//    slidingNormSqInvSqrt = compute a buffer of normalization values by
 //        summing the magnitude squared over a sliding window then taking
-//        the inverse square root using a fast reciprocal approximation, either
-//        with or without mean removal
+//        the inverse square root (same as slidingVarInvSqrt but without mean
+//        removal)
 //    snrCnvrt = converts a normalized correlation quality metric to an SNR
 //        approximation by computing in[i]/max(1-in[i], eps) using a reciprocal
 //        approximation
 //
 //  Important notes on speed/accuracy:
-//    1. Some division methods compute 2 registers worth of divides at once and
+//    1. These functions have been optimized for server-grade CPUs (i.e. Intel
+//       Xeon).  In most cases the optimal implementation is the same between
+//       server-grade and consumer-grade CPU, however when a choice arises, the
+//       implementation will favor server-grade.  For example, in some cases a
+//       true inverse or inverse square root cost will be negligible over the
+//       reciprocal approximation variants on a server but not on a consumer
+//       chip.  In these cases the true calculation was kept to maintain
+//       accuracy but could be sped up on a consumer-grade chip by switching to
+//       the reciprocal approximation.  In many cases, a choice will be given
+//       with multiple implementations available for the user to decide.
+//    2. Some division methods compute 2 registers worth of divides at once and
 //       others do not (this may even differ between the AVX512 and AVX/AVX2
 //       implementations).  This is done because the divisor for 2 dividend
 //       registers can be packed into a single register (i.e. with a complex
 //       divisor) which can reduce the number of div or rcp calls.  For AVX512
 //       this is typically faster but for AVX/AVX2 the extra shuffle and
 //       multiply instructions can actually use more cycles than the rcp call.
-//    2. On some CPUs the div function may be just as fast or slightly faster
+//    3. On some CPUs the div function may be just as fast or slightly faster
 //       than the reciprocal approximation versions (divr, divnr).  This is
 //       because the division operation itself can be pipelined while the other
 //       instructions are running, whereas the reciprocal approximation
 //       versions are using shuffles and multiplies which use the same ports
 //       as the other instructions (which are also shuffles and multiplies).
-//    3. The "true" division methods involving complex dividend, divisor, or
+//    4. The "true" division methods involving complex dividend, divisor, or
 //       both actually compute 1/divisor then multiply the dividend by this.
-//       This greatly improves the speed (see note 1) but comes at the cost of
+//       This greatly improves the speed (see note 2) but comes at the cost of
 //       slightly lower accuracy (up to 1.5 ULP vs. .5 ULP for dividend/divisor)
 //       and range restrictions (1/divisor can overflow or underflow if the
 //       magnitude of the divisor is < 2.9e-39 or > 8.5e37).
-//    4. The magnitude of complex functions that use a fast reciprocal square
+//    5. The magnitude of complex functions that use a fast reciprocal square
 //       root approximation have a relative error up to about 6e-5 with AVX512
 //       and 6e-4 with AVX/AVX2.  For both the regular magnitude (mag) and
 //       reciprocal square root approximation (magr) complex methods the
@@ -419,7 +436,7 @@
 //       gives exactly 0) and larger ones give INF with AVX/AVX2 or NaN with
 //       AVX512 due to computing |in|^2 first then computing the magnitude from
 //       that.
-//    5. The exponential averagers of agc, meanStddev and meanStddevSum are
+//    6. The exponential averagers of agc, meanStddev and meanStddevSum are
 //       computed a whole SIMD register at a time (a prefix scan, with the
 //       average carried from one register to the next), so their results can
 //       differ in the last bits from the default versions, which compute one
@@ -621,7 +638,7 @@ namespace EVM
   // compilers (GCC 12) can expand that in AVX code to a branch per element
   // resulting in significantly slower code.  While the current implementation
   // avoids this branching, it only works for 0-valued elements.  Currently
-  // unused: the division methods skip it for speed (see note 1 at the top of
+  // unused: the division methods skip it for speed (see note 2 at the top of
   // this file), it is kept for code where FE_INVALID-clean tails matter.
   //    in = loaded data to mask, replacing 0's with 1's
   //    msk = mask to select which values are replaced with 1's, see
@@ -2565,69 +2582,53 @@ namespace EVM
       float * const out, float &initMean, float &initVar, const float expCoeff);
   
   // Compute a buffer of normalization factors which can be applied via
-  // muiltiplication.  The factors are computed by summing the magnitude
-  // squared of the input data over a sliding window with the mean removed
-  // then taking the inverse to convert from a divisor to a multiplicand.  Due
-  // to compounded rounding error in the sliding sum, an additional factor is
-  // applied to keep the normalization values slightly higher than the true
-  // magnitude squared so that the normalized data does not exceed unity.  This
-  // version converts normalization values to scale factors with an inverse vs.
-  // inverse square root to normalize the mangitude squared of another buffer
-  // such as the output of a correlator.  
+  // multiplication.  The factors are computed by summing the magnitude
+  // squared of the input data over a sliding window either with or without the
+  // mean removed then taking the inverse to convert from a divisor to a
+  // multiplicand, i.e. out[i] = 1/max(V, eps), where V is the sum of |in|^2
+  // over in[i] to in[i+win-1] (less |sum of in|^2/win, the variance times
+  // win, for the versions that remove the mean).  The magnitudes squared are
+  // rounded to float and the sliding sums are kept in double, where adding and
+  // subtracting float values is exact (unless a value is far smaller than the
+  // sum it is added to), so rounding errors don't build up in the sums and data
+  // that has left the window has no effect on later outputs.  This means a
+  // window of zeros right after high-power data gives V = 0 exactly, and thus
+  // 1/eps.  Note that a NaN or infinite input (or one whose magnitude squared
+  // overflows) stays in the sums, so the outputs from the first window that
+  // contains it onward are NaN (0 while an overflowing value is in the window).
+  // This version converts normalization values to scale factors with an
+  // inverse vs. inverse square root to normalize the magnitude squared of
+  // another buffer such as the output of a correlator.  The output buffer may
+  // be the same as the input buffer.
   //    in = buffer of input data to compute normalization factors from, must
   //        contain len+win-1 elements
   //    len = number of normalization factors to compute
   //    win = sliding window length in samples to sum over
-  //    mscale = scale factor to keep accumulation error from growing the mean
-  //        and shrinking the normalization factor resulting in the normalized
-  //        values exceeding unity, expected to be a value just slightly less
-  //        than 1
   //    out = output buffer of normalization factors
-  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
-      const int win, const double mscale, float * const out);
-  inline void slidingNormSqInvr(float const * const in, const int len,
-      const int win, const double mscale, float * const out);  
-  // Overloaded version that does not remove the mean
-  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
-      const int win, float * const out);
-  inline void slidingNormSqInvr(float const * const in, const int len,
-      const int win, float * const out);
-  
-  // Same as above but assumes the magnitude squared of the input was
-  // pre-computed externally
-  inline void slidingNormSqInvr(float const * const magsq,
-      complex<float> const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  inline void slidingNormSqInvr(float const * const magsq,
-      float const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  // Overloaded version that does not remove the mean
-  inline void slidingNormSqInvr(float const * const magsq, const int len,
-      const int win, float * const out);
+  //    eps = small value to compare with divisor to avoid dividing by zero or
+  //        a negative value
+  inline void slidingVarInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps);
+  inline void slidingVarInv(float const * const in, const int len,
+      const int win, float * const out, const float eps);
+  // Same as slidingVarInv but does not remove the mean
+  inline void slidingNormSqInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps);
+  inline void slidingNormSqInv(float const * const in, const int len,
+      const int win, float * const out, const float eps);
 
-  // Same as slidingNormSqInvr but computes an inverse square root for
-  // normalizing magnitude or vs. magnitude squared  
-  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
-      const int len, const int win, const double mscale, float * const out);
-  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
-      const int win, const double mscale, float * const out);  
-  // Overloaded version that does not remove the mean
-  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
-      const int len, const int win, float * const out);
-  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
-      const int win, float * const out);
-  
-  // Same as above but assumes the magnitude squared of the input was
-  // pre-computed externally
-  inline void slidingNormSqInvrSqrt(float const * const magsq,
-      complex<float> const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  inline void slidingNormSqInvrSqrt(float const * const magsq,
-      float const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  // Overloaded version that does not remove the mean
-  inline void slidingNormSqInvrSqrt(float const * const magsq, const int len,
-      const int win, float * const out);
+  // Same as slidingVarInv but computes the inverse square root,
+  // out[i] = 1/sqrt(max(V, eps)), for normalizing a magnitude rather than a
+  // magnitude squared
+  inline void slidingVarInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps);
+  inline void slidingVarInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps);
+  // Same as slidingNormSqInv but computes the inverse square root
+  inline void slidingNormSqInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps);
+  inline void slidingNormSqInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps);
   
   
   // Convert a normalized correlation quality metric to an SNR approximation by
@@ -2895,6 +2896,112 @@ namespace EVM
     __m256 out = _mm256_blend_ps(init, _mm256_mul_ps(init, c1), 0xaa);
     out = _mm256_blend_ps(out, _mm256_mul_ps(out, c2), 0xcc);
     return _mm256_blend_ps(out, _mm256_mul_ps(out, c4), 0xf0);
+  }
+
+  // Returns the prefix sums of the lanes of a register of doubles (lane k gets
+  // the sum of lanes 0 to k), computed like expAvgSum without the
+  // coefficients: log2(lanes) steps that each add the register shifted up by
+  // 1, 2 (and 4) lanes with zeros shifted in.  The sliding window sums use
+  // these to add a register's worth of changes to the sums at once.
+  //    in = input register
+  //    EVM::prefixSumPd512 = sum of lanes 0 to k of in, in each lane k
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline __m512d prefixSumPd512(__m512d in)
+  {
+    // the empty asm hides the zero from the optimizer (see laneShift512)
+    __m512i zero = _mm512_setzero_si512();
+    __asm__("" : "+v"(zero));
+    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
+        _mm512_castpd_si512(in), zero, 7)));
+    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
+        _mm512_castpd_si512(in), zero, 6)));
+    return _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
+        _mm512_castpd_si512(in), zero, 4)));
+  }
+  __attribute__((__target__("avx2"), __always_inline__))
+  inline __m256d prefixSumPdAvx2(__m256d in)
+  {
+    // [v0,v0,v1,v2] with lane 0 then zeroed by the blend, and [0,0 | v0,v1]
+    in = _mm256_add_pd(in, _mm256_blend_pd(_mm256_permute4x64_pd(in, 0x90),
+        _mm256_setzero_pd(), 0x1));
+    return _mm256_add_pd(in, _mm256_permute2f128_pd(in, in, 0x08));
+  }
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m256d prefixSumPdAvx(__m256d in)
+  {
+    // AVX has no permute across the 128-bit halves but permute2f128: sh is in
+    // shifted up by a whole half ([0,0 | v0,v1], the low half from zero), and
+    // the shuffle takes [0,v0 | v1,v2] from sh and in.  The empty asm hides
+    // the zero from the optimizer: icpx otherwise inserts v0,v1 into whatever
+    // register it picks and blends the zero in later, and in the sliding
+    // window kernels it picked the running sum, which chained each register's
+    // prefix sums to the previous register's
+    __m256d zero = _mm256_setzero_pd();
+    __asm__("" : "+x"(zero));
+    const __m256d sh = _mm256_permute2f128_pd(in, zero, 0x02);
+    in = _mm256_add_pd(in, _mm256_shuffle_pd(sh, in, 0x4));
+    return _mm256_add_pd(in, _mm256_permute2f128_pd(in, zero, 0x02));
+  }
+
+  // Returns |in|^2 = re*re+im*im with each square rounded to float before
+  // the add, the same way wherever it is computed.  This method exists
+  // to maintain computational consistency for things like sliding window sums
+  // where an element's |in|^2 is added when it enters the window and
+  // subtracted when it leaves, when it was observed that some compilers and
+  // optimizations resulted in a different rounding on both ends due to use of
+  // FMA on one and not the other.  The ingoing and outgoing samples only
+  // cancel exactly if the same rounding is used on both and the empty asm
+  // keeps the compiler from fusing a square and add into an FMA, which icpx
+  // does in some loops but not others.  In most places this helper is used
+  // this form should be free or negligible.
+  //    re = real parts (magSqNoFma256, magSqNoFma128)
+  //    im = imaginary parts (magSqNoFma256, magSqNoFma128)
+  //    in = complex value (magSqNoFma)
+  //    EVM::magSqNoFma256 = re*re+im*im, each square rounded first
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m256 magSqNoFma256(const __m256 re, const __m256 im)
+  {
+    __m256 re2 = _mm256_mul_ps(re, re);
+    __m256 im2 = _mm256_mul_ps(im, im);
+    __asm__("" : "+x"(re2), "+x"(im2));
+    return _mm256_add_ps(re2, im2);
+  }
+  __attribute__((__target__("avx"), __always_inline__))
+  inline __m128 magSqNoFma128(const __m128 re, const __m128 im)
+  {
+    __m128 re2 = _mm_mul_ps(re, re);
+    __m128 im2 = _mm_mul_ps(im, im);
+    __asm__("" : "+x"(re2), "+x"(im2));
+    return _mm_add_ps(re2, im2);
+  }
+  inline float magSqNoFma(const complex<float> in)
+  {
+    float re2 = in.real()*in.real();
+    float im2 = in.imag()*in.imag();
+    __asm__("" : "+x"(re2), "+x"(im2));
+    return re2 + im2;
+  }
+
+  // Returns |in|^2 of 16 complex values given as two registers of 8, in
+  // element order, with each square rounded to float before the add as in
+  // magSqNoFma256 (two permutex2var put the squares of the real parts and of
+  // the imaginary parts in element order)
+  //    lo = complex values 0 to 7 (16 floats)
+  //    hi = complex values 8 to 15 (16 floats)
+  //    EVM::magSqNoFma512 = |in|^2 of the 16 values, each square rounded
+  //        first
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline __m512 magSqNoFma512(const __m512 lo, const __m512 hi)
+  {
+    __m512 lo2 = _mm512_mul_ps(lo, lo);
+    __m512 hi2 = _mm512_mul_ps(hi, hi);
+    __asm__("" : "+v"(lo2), "+v"(hi2));
+    const __m512i reIdx = _mm512_setr_epi32(0,2,4,6,8,10,12,14,
+                                            16,18,20,22,24,26,28,30);
+    const __m512i imIdx = _mm512_setr_epi32(1,3,5,7,9,11,13,15,
+                                            17,19,21,23,25,27,29,31);
+    return _mm512_add_ps(_mm512_permutex2var_ps(lo2, reIdx, hi2),
+        _mm512_permutex2var_ps(lo2, imIdx, hi2));
   }
 
   //==================//
@@ -41415,71 +41522,1716 @@ namespace EVM
     meanStddevSum(in, len, out, initMean, initVar, expCoeff, 1.0f, 0.0f);
   }
   
+  // Kernels of slidingVarInv and slidingVarInvSqrt (complex data, with mean
+  // removal) for each path: the sliding window variance times win, then
+  // 1/max(V, eps), or 1/sqrt(max(V, eps)) with INV_SQRT.  INV_SQRT is decided
+  // at compile time, so neither function pays for the other's last step.
+  //    in = buffer of input data, must contain len+win-1 elements
+  //    len = number of normalization factors to compute
+  //    win = sliding window length in samples to sum over
+  //    out = output buffer of normalization factors
+  //    eps = small value to compare with V before the inverse
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void slidingVar512(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m512 ld;
+    __m256 re, im, den;
+    __m512d reIn, imIn, magIn, reOut, imOut, magOut, winRe, winIm, winMag;
+    // puts the real parts in the low half and the imaginary parts in the high
+    // half
+    const __m512i deint = _mm512_setr_epi32(0,2,4,6,8,10,12,14,
+                                            1,3,5,7,9,11,13,15);
+    // index of the last lane, hidden from the optimizer since icpx otherwise
+    // turns the broadcast permute into 2 shuffles
+    __m512i last = _mm512_set1_epi64(7);
+    __asm__("" : "+v"(last));
+    const __m512d rwin = _mm512_set1_pd(1.0/win);
+    const __m256 ep = _mm256_set1_ps(eps);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    // sums of the real parts, imaginary parts and magnitudes squared (rounded
+    // to float) over the first window, in double
+    __m512d sumRe = _mm512_setzero_pd();
+    __m512d sumIm = _mm512_setzero_pd();
+    __m512d sumMag = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=8) // 8 complex elements per register, the last masked
+    {
+      ld = _mm512_permutexvar_ps(deint, _mm512_maskz_loadu_ps(
+          mask16(std::min(win-i, 8)<<1), &fin[2*i]));
+      re = _mm512_castps512_ps256(ld);
+      im = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ld), 1));
+      sumRe = _mm512_add_pd(sumRe, _mm512_cvtps_pd(re));
+      sumIm = _mm512_add_pd(sumIm, _mm512_cvtps_pd(im));
+      sumMag = _mm512_add_pd(sumMag, _mm512_cvtps_pd(magSqNoFma256(re, im)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    const double sRe = _mm512_reduce_add_pd(sumRe);
+    const double sIm = _mm512_reduce_add_pd(sumIm);
+    const double sMag = _mm512_reduce_add_pd(sumMag);
+    float den0 = std::max(static_cast<float>(
+        sMag-(sRe*sRe+sIm*sIm)*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumRe = _mm512_set1_pd(sRe);
+    sumIm = _mm512_set1_pd(sIm);
+    sumMag = _mm512_set1_pd(sMag);
+    // 8 outputs per register: elements i+win-1 to i+win+6 enter the window
+    // and i-1 to i+6 leave it
+    for(i=1; i<len-7; i+=8)
+    {
+      ld = _mm512_permutexvar_ps(deint, _mm512_loadu_ps(&fin[2*(i+win-1)]));
+      re = _mm512_castps512_ps256(ld);
+      im = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ld), 1));
+      reIn = _mm512_cvtps_pd(re);
+      imIn = _mm512_cvtps_pd(im);
+      magIn = _mm512_cvtps_pd(magSqNoFma256(re, im));
+      ld = _mm512_permutexvar_ps(deint, _mm512_loadu_ps(&fin[2*(i-1)]));
+      re = _mm512_castps512_ps256(ld);
+      im = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ld), 1));
+      reOut = _mm512_cvtps_pd(re);
+      imOut = _mm512_cvtps_pd(im);
+      magOut = _mm512_cvtps_pd(magSqNoFma256(re, im));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+7, the last of which carry into the next register
+      reIn = prefixSumPd512(_mm512_sub_pd(reIn, reOut));
+      imIn = prefixSumPd512(_mm512_sub_pd(imIn, imOut));
+      magIn = prefixSumPd512(_mm512_sub_pd(magIn, magOut));
+      winRe = _mm512_add_pd(sumRe, reIn);
+      winIm = _mm512_add_pd(sumIm, imIn);
+      winMag = _mm512_add_pd(sumMag, magIn);
+      sumRe = _mm512_add_pd(sumRe, _mm512_permutexvar_pd(last, reIn));
+      sumIm = _mm512_add_pd(sumIm, _mm512_permutexvar_pd(last, imIn));
+      sumMag = _mm512_add_pd(sumMag, _mm512_permutexvar_pd(last, magIn));
+      // win*variance = sum|in|^2 - |sum in|^2/win, then 1/max(V, eps) (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winMag = _mm512_fnmadd_pd(_mm512_fmadd_pd(winIm, winIm,
+          _mm512_mul_pd(winRe, winRe)), rwin, winMag);
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i], _mm256_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 8)
+    if(i<len)
+    {
+      const __mmask16 mk = mask16((len-i)<<1);
+      ld = _mm512_permutexvar_ps(deint, _mm512_maskz_loadu_ps(mk,
+          &fin[2*(i+win-1)]));
+      re = _mm512_castps512_ps256(ld);
+      im = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ld), 1));
+      reIn = _mm512_cvtps_pd(re);
+      imIn = _mm512_cvtps_pd(im);
+      magIn = _mm512_cvtps_pd(magSqNoFma256(re, im));
+      ld = _mm512_permutexvar_ps(deint, _mm512_maskz_loadu_ps(mk,
+          &fin[2*(i-1)]));
+      re = _mm512_castps512_ps256(ld);
+      im = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ld), 1));
+      reOut = _mm512_cvtps_pd(re);
+      imOut = _mm512_cvtps_pd(im);
+      magOut = _mm512_cvtps_pd(magSqNoFma256(re, im));
+      winRe = _mm512_add_pd(sumRe, prefixSumPd512(_mm512_sub_pd(reIn,
+          reOut)));
+      winIm = _mm512_add_pd(sumIm, prefixSumPd512(_mm512_sub_pd(imIn,
+          imOut)));
+      winMag = _mm512_add_pd(sumMag, prefixSumPd512(_mm512_sub_pd(magIn,
+          magOut)));
+      winMag = _mm512_fnmadd_pd(_mm512_fmadd_pd(winIm, winIm,
+          _mm512_mul_pd(winRe, winRe)), rwin, winMag);
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm512_mask_storeu_ps(&out[i], mask16(len-i), _mm512_castps256_ps512(
+          _mm256_div_ps(one, den)));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void slidingVarAvx2(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m256 ld;
+    __m128 re, im, den;
+    __m256d reIn, imIn, magIn, reOut, imOut, magOut, winRe, winIm, winMag;
+    // puts the 4 real parts in the low half and the imaginary parts in the
+    // high half
+    const __m256i deint = _mm256_setr_epi32(0,2,4,6,1,3,5,7);
+    const __m256d rwin = _mm256_set1_pd(1.0/win);
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sums of the real parts, imaginary parts and magnitudes squared (rounded
+    // to float) over the first window, in double
+    __m256d sumRe = _mm256_setzero_pd();
+    __m256d sumIm = _mm256_setzero_pd();
+    __m256d sumMag = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 complex elements per register, the last masked
+    {
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*i],
+          _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(win-i, 4)<<1]))), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sumRe = _mm256_add_pd(sumRe, _mm256_cvtps_pd(re));
+      sumIm = _mm256_add_pd(sumIm, _mm256_cvtps_pd(im));
+      sumMag = _mm256_add_pd(sumMag, _mm256_cvtps_pd(magSqNoFma128(re, im)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumRe);
+    const double sRe = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumIm);
+    const double sIm = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumMag);
+    const double sMag = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(
+        sMag-(sRe*sRe+sIm*sIm)*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumRe = _mm256_set1_pd(sRe);
+    sumIm = _mm256_set1_pd(sIm);
+    sumMag = _mm256_set1_pd(sMag);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 leave it
+    for(i=1; i<len-3; i+=4)
+    {
+      ld = _mm256_permutevar8x32_ps(_mm256_loadu_ps(&fin[2*(i+win-1)]), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      reIn = _mm256_cvtps_pd(re);
+      imIn = _mm256_cvtps_pd(im);
+      magIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_permutevar8x32_ps(_mm256_loadu_ps(&fin[2*(i-1)]), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      reOut = _mm256_cvtps_pd(re);
+      imOut = _mm256_cvtps_pd(im);
+      magOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carry into the next register
+      reIn = prefixSumPdAvx2(_mm256_sub_pd(reIn, reOut));
+      imIn = prefixSumPdAvx2(_mm256_sub_pd(imIn, imOut));
+      magIn = prefixSumPdAvx2(_mm256_sub_pd(magIn, magOut));
+      winRe = _mm256_add_pd(sumRe, reIn);
+      winIm = _mm256_add_pd(sumIm, imIn);
+      winMag = _mm256_add_pd(sumMag, magIn);
+      sumRe = _mm256_add_pd(sumRe, _mm256_permute4x64_pd(reIn, 0xff));
+      sumIm = _mm256_add_pd(sumIm, _mm256_permute4x64_pd(imIn, 0xff));
+      sumMag = _mm256_add_pd(sumMag, _mm256_permute4x64_pd(magIn, 0xff));
+      // win*variance = sum|in|^2 - |sum in|^2/win, then 1/max(V, eps) (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winMag = _mm256_fnmadd_pd(_mm256_fmadd_pd(winIm, winIm,
+          _mm256_mul_pd(winRe, winRe)), rwin, winMag);
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 4)
+    if(i<len)
+    {
+      // note masks[] has 2 entries per complex element
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[(len-i)<<1]));
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*(i+win-1)],
+          msk), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      reIn = _mm256_cvtps_pd(re);
+      imIn = _mm256_cvtps_pd(im);
+      magIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*(i-1)], msk),
+          deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      reOut = _mm256_cvtps_pd(re);
+      imOut = _mm256_cvtps_pd(im);
+      magOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      winRe = _mm256_add_pd(sumRe, prefixSumPdAvx2(_mm256_sub_pd(reIn,
+          reOut)));
+      winIm = _mm256_add_pd(sumIm, prefixSumPdAvx2(_mm256_sub_pd(imIn,
+          imOut)));
+      winMag = _mm256_add_pd(sumMag, prefixSumPdAvx2(_mm256_sub_pd(magIn,
+          magOut)));
+      winMag = _mm256_fnmadd_pd(_mm256_fmadd_pd(winIm, winIm,
+          _mm256_mul_pd(winRe, winRe)), rwin, winMag);
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i])),
+          _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void slidingVarAvx(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m256 ld;
+    __m128 re, im, den;
+    __m256d reIn, imIn, magIn, reOut, imOut, magOut, winRe, winIm, winMag;
+    const __m256d rwin = _mm256_set1_pd(1.0/win);
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sums of the real parts, imaginary parts and magnitudes squared (rounded
+    // to float) over the first window, in double
+    __m256d sumRe = _mm256_setzero_pd();
+    __m256d sumIm = _mm256_setzero_pd();
+    __m256d sumMag = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 complex elements per register, the last masked
+    {
+      ld = _mm256_maskload_ps(&fin[2*i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(win-i, 4)<<1])));
+      // real and imaginary parts of the two halves
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sumRe = _mm256_add_pd(sumRe, _mm256_cvtps_pd(re));
+      sumIm = _mm256_add_pd(sumIm, _mm256_cvtps_pd(im));
+      sumMag = _mm256_add_pd(sumMag, _mm256_cvtps_pd(magSqNoFma128(re, im)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumRe);
+    const double sRe = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumIm);
+    const double sIm = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumMag);
+    const double sMag = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(
+        sMag-(sRe*sRe+sIm*sIm)*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumRe = _mm256_set1_pd(sRe);
+    sumIm = _mm256_set1_pd(sIm);
+    sumMag = _mm256_set1_pd(sMag);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 leave it
+    for(i=1; i<len-3; i+=4)
+    {
+      ld = _mm256_loadu_ps(&fin[2*(i+win-1)]);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      reIn = _mm256_cvtps_pd(re);
+      imIn = _mm256_cvtps_pd(im);
+      magIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_loadu_ps(&fin[2*(i-1)]);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      reOut = _mm256_cvtps_pd(re);
+      imOut = _mm256_cvtps_pd(im);
+      magOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carry into the next register
+      // ([v3,v3 | v3,v3] from permute2f128 and permute_pd)
+      reIn = prefixSumPdAvx(_mm256_sub_pd(reIn, reOut));
+      imIn = prefixSumPdAvx(_mm256_sub_pd(imIn, imOut));
+      magIn = prefixSumPdAvx(_mm256_sub_pd(magIn, magOut));
+      winRe = _mm256_add_pd(sumRe, reIn);
+      winIm = _mm256_add_pd(sumIm, imIn);
+      winMag = _mm256_add_pd(sumMag, magIn);
+      sumRe = _mm256_add_pd(sumRe, _mm256_permute_pd(
+          _mm256_permute2f128_pd(reIn, reIn, 0x11), 0xf));
+      sumIm = _mm256_add_pd(sumIm, _mm256_permute_pd(
+          _mm256_permute2f128_pd(imIn, imIn, 0x11), 0xf));
+      sumMag = _mm256_add_pd(sumMag, _mm256_permute_pd(
+          _mm256_permute2f128_pd(magIn, magIn, 0x11), 0xf));
+      // win*variance = sum|in|^2 - |sum in|^2/win, then 1/max(V, eps) (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winMag = _mm256_sub_pd(winMag, _mm256_mul_pd(_mm256_add_pd(
+          _mm256_mul_pd(winRe, winRe), _mm256_mul_pd(winIm, winIm)), rwin));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 4)
+    if(i<len)
+    {
+      // note masks[] has 2 entries per complex element
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[(len-i)<<1]));
+      ld = _mm256_maskload_ps(&fin[2*(i+win-1)], msk);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      reIn = _mm256_cvtps_pd(re);
+      imIn = _mm256_cvtps_pd(im);
+      magIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_maskload_ps(&fin[2*(i-1)], msk);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      reOut = _mm256_cvtps_pd(re);
+      imOut = _mm256_cvtps_pd(im);
+      magOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      winRe = _mm256_add_pd(sumRe, prefixSumPdAvx(_mm256_sub_pd(reIn,
+          reOut)));
+      winIm = _mm256_add_pd(sumIm, prefixSumPdAvx(_mm256_sub_pd(imIn,
+          imOut)));
+      winMag = _mm256_add_pd(sumMag, prefixSumPdAvx(_mm256_sub_pd(magIn,
+          magOut)));
+      winMag = _mm256_sub_pd(winMag, _mm256_mul_pd(_mm256_add_pd(
+          _mm256_mul_pd(winRe, winRe), _mm256_mul_pd(winIm, winIm)), rwin));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winMag));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i])),
+          _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  inline void slidingVarDefault(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    const double rwin = 1.0/win;
+    complex<float> const * endptr = &in[win-1];
+    double sum = 0.0;   // sliding sum of mag. sq.
+    double msumr = 0.0; // sliding sum of mean, real part
+    double msumi = 0.0; // sliding sum of mean, imaginary part
+    float val;   // temporary output holder to avoid overwriting input
+    float den;   // divisor: max(V, eps), or its square root
+    // compute initial sums over the window, except for last sample (the
+    // magnitudes squared are floats, which add and subtract exactly in double,
+    // see magSqNoFma)
+    for(int i=0; i<win-1; ++i)
+    {
+      sum += magSqNoFma(in[i]);
+      msumr += in[i].real();
+      msumi += in[i].imag();
+    }
+    // slide the window, dropping old values and adding new to compute sliding
+    // window summations of magnitude squared and mean
+    for(int i=0; i<len; ++i)
+    {
+      msumr += endptr->real();
+      msumi += endptr->imag();
+      sum += magSqNoFma(*endptr);
+      den = std::max(static_cast<float>(
+          sum-(msumr*msumr+msumi*msumi)*rwin), eps);
+      if constexpr (INV_SQRT) den = std::sqrt(den);
+      // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+      // Newton-Raphson step, which gives NaN for 0 and INF
+      __asm__("" : "+x"(den));
+      val = 1.0f/den;
+      sum -= magSqNoFma(in[i]);
+      msumr -= in[i].real();
+      msumi -= in[i].imag();
+      out[i] = val;
+      ++endptr;
+    }
+    return;
+  }
+
+  // Kernels of slidingVarInv and slidingVarInvSqrt for real data, as for
+  // complex data, with the squares (rounded to float) and the values summed
+  // in double.  With out on top of in, outputs i to i+7 (i+3 on AVX2/AVX)
+  // overwrite in[i] to in[i+7], and in[i+7] leaves the window at output i+8,
+  // so the elements that leave the window for the next register of outputs
+  // are loaded before the current register is stored.
+  //    in, len, win, out, eps = as for the complex data kernels
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void slidingVar512(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m256 ldIn, ldOut, ldNext, den;
+    __m512d xIn, sqIn, xOut, sqOut, winX, winSq;
+    // index of the last lane, hidden from the optimizer since icpx otherwise
+    // turns the broadcast permute into 2 shuffles
+    __m512i last = _mm512_set1_epi64(7);
+    __asm__("" : "+v"(last));
+    const __m512d rwin = _mm512_set1_pd(1.0/win);
+    const __m256 ep = _mm256_set1_ps(eps);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    // sums of the values and their squares (rounded to float) over the first
+    // window, in double
+    __m512d sumX = _mm512_setzero_pd();
+    __m512d sumSq = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=8) // 8 elements per register, the last masked
+    {
+      ldIn = _mm512_castps512_ps256(_mm512_maskz_loadu_ps(
+          mask16(std::min(win-i, 8)), &in[i]));
+      sumX = _mm512_add_pd(sumX, _mm512_cvtps_pd(ldIn));
+      sumSq = _mm512_add_pd(sumSq, _mm512_cvtps_pd(_mm256_mul_ps(ldIn, ldIn)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    const double sX = _mm512_reduce_add_pd(sumX);
+    const double sSq = _mm512_reduce_add_pd(sumSq);
+    float den0 = std::max(static_cast<float>(sSq-sX*sX*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumX = _mm512_set1_pd(sX);
+    sumSq = _mm512_set1_pd(sSq);
+    // 8 outputs per register: elements i+win-1 to i+win+6 enter the window
+    // and i-1 to i+6 (ldOut, loaded the register before) leave it
+    ldOut = _mm512_castps512_ps256(_mm512_maskz_loadu_ps(
+        mask16(std::min(len-1, 8)), &in[0]));
+    for(i=1; i<len-7; i+=8)
+    {
+      ldIn = _mm256_loadu_ps(&in[i+win-1]);
+      ldNext = _mm512_castps512_ps256(_mm512_maskz_loadu_ps(
+          mask16(std::min(len-8-i, 8)), &in[i+7]));
+      xIn = _mm512_cvtps_pd(ldIn);
+      sqIn = _mm512_cvtps_pd(_mm256_mul_ps(ldIn, ldIn));
+      xOut = _mm512_cvtps_pd(ldOut);
+      sqOut = _mm512_cvtps_pd(_mm256_mul_ps(ldOut, ldOut));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+7, the last of which carry into the next register
+      xIn = prefixSumPd512(_mm512_sub_pd(xIn, xOut));
+      sqIn = prefixSumPd512(_mm512_sub_pd(sqIn, sqOut));
+      winX = _mm512_add_pd(sumX, xIn);
+      winSq = _mm512_add_pd(sumSq, sqIn);
+      sumX = _mm512_add_pd(sumX, _mm512_permutexvar_pd(last, xIn));
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, sqIn));
+      // win*variance = sum in^2 - (sum in)^2/win, then the inverse (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winSq = _mm512_fnmadd_pd(_mm512_mul_pd(winX, winX), rwin, winSq);
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i], _mm256_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 8), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const __mmask16 mk = mask16(len-i);
+      ldIn = _mm512_castps512_ps256(_mm512_maskz_loadu_ps(mk,
+          &in[i+win-1]));
+      xIn = _mm512_cvtps_pd(ldIn);
+      sqIn = _mm512_cvtps_pd(_mm256_mul_ps(ldIn, ldIn));
+      xOut = _mm512_cvtps_pd(ldOut);
+      sqOut = _mm512_cvtps_pd(_mm256_mul_ps(ldOut, ldOut));
+      winX = _mm512_add_pd(sumX, prefixSumPd512(_mm512_sub_pd(xIn, xOut)));
+      winSq = _mm512_add_pd(sumSq, prefixSumPd512(_mm512_sub_pd(sqIn,
+          sqOut)));
+      winSq = _mm512_fnmadd_pd(_mm512_mul_pd(winX, winX), rwin, winSq);
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm512_mask_storeu_ps(&out[i], mk, _mm512_castps256_ps512(
+          _mm256_div_ps(one, den)));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void slidingVarAvx2(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m128 ldIn, ldOut, ldNext, den;
+    __m256d xIn, sqIn, xOut, sqOut, winX, winSq;
+    const __m256d rwin = _mm256_set1_pd(1.0/win);
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sums of the values and their squares (rounded to float) over the first
+    // window, in double
+    __m256d sumX = _mm256_setzero_pd();
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 elements per register, the last masked
+    {
+      ldIn = _mm_maskload_ps(&in[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[std::min(win-i, 4)])));
+      sumX = _mm256_add_pd(sumX, _mm256_cvtps_pd(ldIn));
+      sumSq = _mm256_add_pd(sumSq, _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumX);
+    const double sX = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq-sX*sX*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumX = _mm256_set1_pd(sX);
+    sumSq = _mm256_set1_pd(sSq);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 (ldOut, loaded the register before) leave it
+    ldOut = _mm_maskload_ps(&in[0], _mm_load_si128(
+        reinterpret_cast<__m128i const *>(masks[std::min(len-1, 4)])));
+    for(i=1; i<len-3; i+=4)
+    {
+      ldIn = _mm_loadu_ps(&in[i+win-1]);
+      ldNext = _mm_maskload_ps(&in[i+3], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[std::min(len-4-i, 4)])));
+      xIn = _mm256_cvtps_pd(ldIn);
+      sqIn = _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn));
+      xOut = _mm256_cvtps_pd(ldOut);
+      sqOut = _mm256_cvtps_pd(_mm_mul_ps(ldOut, ldOut));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carry into the next register
+      xIn = prefixSumPdAvx2(_mm256_sub_pd(xIn, xOut));
+      sqIn = prefixSumPdAvx2(_mm256_sub_pd(sqIn, sqOut));
+      winX = _mm256_add_pd(sumX, xIn);
+      winSq = _mm256_add_pd(sumSq, sqIn);
+      sumX = _mm256_add_pd(sumX, _mm256_permute4x64_pd(xIn, 0xff));
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute4x64_pd(sqIn, 0xff));
+      // win*variance = sum in^2 - (sum in)^2/win, then the inverse (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winSq = _mm256_fnmadd_pd(_mm256_mul_pd(winX, winX), rwin, winSq);
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 4), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const __m128i msk = _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i]));
+      ldIn = _mm_maskload_ps(&in[i+win-1], msk);
+      xIn = _mm256_cvtps_pd(ldIn);
+      sqIn = _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn));
+      xOut = _mm256_cvtps_pd(ldOut);
+      sqOut = _mm256_cvtps_pd(_mm_mul_ps(ldOut, ldOut));
+      winX = _mm256_add_pd(sumX, prefixSumPdAvx2(_mm256_sub_pd(xIn, xOut)));
+      winSq = _mm256_add_pd(sumSq, prefixSumPdAvx2(_mm256_sub_pd(sqIn,
+          sqOut)));
+      winSq = _mm256_fnmadd_pd(_mm256_mul_pd(winX, winX), rwin, winSq);
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], msk, _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void slidingVarAvx(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m128 ldIn, ldOut, ldNext, den;
+    __m256d xIn, sqIn, xOut, sqOut, winX, winSq;
+    const __m256d rwin = _mm256_set1_pd(1.0/win);
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sums of the values and their squares (rounded to float) over the first
+    // window, in double
+    __m256d sumX = _mm256_setzero_pd();
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 elements per register, the last masked
+    {
+      ldIn = _mm_maskload_ps(&in[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[std::min(win-i, 4)])));
+      sumX = _mm256_add_pd(sumX, _mm256_cvtps_pd(ldIn));
+      sumSq = _mm256_add_pd(sumSq, _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn)));
+    }
+    // output 0 from the first window's sums, which then carry into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumX);
+    const double sX = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq-sX*sX*(1.0/win)), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumX = _mm256_set1_pd(sX);
+    sumSq = _mm256_set1_pd(sSq);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 (ldOut, loaded the register before) leave it
+    ldOut = _mm_maskload_ps(&in[0], _mm_load_si128(
+        reinterpret_cast<__m128i const *>(masks[std::min(len-1, 4)])));
+    for(i=1; i<len-3; i+=4)
+    {
+      ldIn = _mm_loadu_ps(&in[i+win-1]);
+      ldNext = _mm_maskload_ps(&in[i+3], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[std::min(len-4-i, 4)])));
+      xIn = _mm256_cvtps_pd(ldIn);
+      sqIn = _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn));
+      xOut = _mm256_cvtps_pd(ldOut);
+      sqOut = _mm256_cvtps_pd(_mm_mul_ps(ldOut, ldOut));
+      // the changes to the sums since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carry into the next register
+      xIn = prefixSumPdAvx(_mm256_sub_pd(xIn, xOut));
+      sqIn = prefixSumPdAvx(_mm256_sub_pd(sqIn, sqOut));
+      winX = _mm256_add_pd(sumX, xIn);
+      winSq = _mm256_add_pd(sumSq, sqIn);
+      sumX = _mm256_add_pd(sumX, _mm256_permute_pd(
+          _mm256_permute2f128_pd(xIn, xIn, 0x11), 0xf));
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute_pd(
+          _mm256_permute2f128_pd(sqIn, sqIn, 0x11), 0xf));
+      // win*variance = sum in^2 - (sum in)^2/win, then the inverse (note:
+      // max_ps returns the second operand on NaN, so a NaN V gives NaN)
+      winSq = _mm256_sub_pd(winSq, _mm256_mul_pd(
+          _mm256_mul_pd(winX, winX), rwin));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 4), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const __m128i msk = _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i]));
+      ldIn = _mm_maskload_ps(&in[i+win-1], msk);
+      xIn = _mm256_cvtps_pd(ldIn);
+      sqIn = _mm256_cvtps_pd(_mm_mul_ps(ldIn, ldIn));
+      xOut = _mm256_cvtps_pd(ldOut);
+      sqOut = _mm256_cvtps_pd(_mm_mul_ps(ldOut, ldOut));
+      winX = _mm256_add_pd(sumX, prefixSumPdAvx(_mm256_sub_pd(xIn, xOut)));
+      winSq = _mm256_add_pd(sumSq, prefixSumPdAvx(_mm256_sub_pd(sqIn,
+          sqOut)));
+      winSq = _mm256_sub_pd(winSq, _mm256_mul_pd(
+          _mm256_mul_pd(winX, winX), rwin));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], msk, _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  inline void slidingVarDefault(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    const double rwin = 1.0/win;
+    float const * endptr = &in[win-1];
+    double sum = 0.0;   // sliding sum of squares
+    double msum = 0.0;  // sliding sum of the values, for the mean
+    float val;   // temporary output holder to avoid overwriting input
+    float den;   // divisor: max(V, eps), or its square root
+    // compute initial sums over the window, except for last sample (the
+    // squares are floats, which add and subtract exactly in double)
+    for(int i=0; i<win-1; ++i)
+    {
+      sum += in[i]*in[i];
+      msum += in[i];
+    }
+    // slide the window, dropping old values and adding new to compute sliding
+    // window summations of the squares and the values
+    for(int i=0; i<len; ++i)
+    {
+      msum += *endptr;
+      sum += (*endptr)*(*endptr);
+      den = std::max(static_cast<float>(sum-msum*msum*rwin), eps);
+      if constexpr (INV_SQRT) den = std::sqrt(den);
+      // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+      // Newton-Raphson step, which gives NaN for 0 and INF
+      __asm__("" : "+x"(den));
+      val = 1.0f/den;
+      sum -= in[i]*in[i];
+      msum -= in[i];
+      out[i] = val;
+      ++endptr;
+    }
+    return;
+  }
+  // Kernels of slidingNormSqInv and slidingNormSqInvSqrt (no mean removal):
+  // the sliding window sum S of |in|^2 (rounded to float) in double, then
+  // 1/max(S, eps), or 1/sqrt(max(S, eps)) with INV_SQRT.  The AVX-512 versions
+  // take 16 outputs per pass, the real data AVX2/AVX ones 8, and the complex
+  // data AVX2/AVX ones 4.  Their real data versions load the elements that
+  // leave the window for the next pass before storing the current one, as
+  // the real data slidingVar kernels do.
+  //    in, len, win, out, eps = as for the slidingVar kernels
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void slidingNormSq512(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m512 sqIn, sqOut;
+    __m256 den;
+    __m512d diff, winSq;
+    // index of the last lane, hidden from the optimizer since icpx otherwise
+    // turns the broadcast permute into 2 shuffles
+    __m512i last = _mm512_set1_epi64(7);
+    __asm__("" : "+v"(last));
+    const __m256 ep = _mm256_set1_ps(eps);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    // sum of |in|^2 over the first window, in double
+    __m512d sumSq = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=16) // 16 complex elements per 2 registers, the last masked
+    {
+      const int n = std::min(win-i, 16);
+      sqIn = magSqNoFma512(_mm512_maskz_loadu_ps(mask16(std::min(2*n, 16)),
+          &fin[2*i]), _mm512_maskz_loadu_ps(mask16(std::max(2*n-16, 0)),
+          &fin[2*i+16]));
+      sumSq = _mm512_add_pd(sumSq, _mm512_add_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(_mm256_castpd_ps(
+          _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1)))));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    const double sSq = _mm512_reduce_add_pd(sumSq);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm512_set1_pd(sSq);
+    // 16 outputs per pass, 8 per register of doubles: elements i+win-1 to
+    // i+win+14 enter the window and i-1 to i+14 leave it
+    for(i=1; i<len-15; i+=16)
+    {
+      sqIn = magSqNoFma512(_mm512_loadu_ps(&fin[2*(i+win-1)]),
+          _mm512_loadu_ps(&fin[2*(i+win-1)+16]));
+      sqOut = magSqNoFma512(_mm512_loadu_ps(&fin[2*(i-1)]),
+          _mm512_loadu_ps(&fin[2*(i-1)+16]));
+      // outputs i to i+7: the changes to the sum since output i-1, whose
+      // last carries into the next register (note: max_ps returns the second
+      // operand on NaN, so a NaN sum gives NaN)
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqOut))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i], _mm256_div_ps(one, den));
+      // outputs i+8 to i+15
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_castpd_ps(
+          _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1))),
+          _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(
+          _mm512_castps_pd(sqOut), 1)))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i+8], _mm256_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 16)
+    if(i<len)
+    {
+      const int n = len-i;
+      const __mmask16 mk1 = mask16(std::min(2*n, 16));
+      const __mmask16 mk2 = mask16(std::max(2*n-16, 0));
+      sqIn = magSqNoFma512(_mm512_maskz_loadu_ps(mk1, &fin[2*(i+win-1)]),
+          _mm512_maskz_loadu_ps(mk2, &fin[2*(i+win-1)+16]));
+      sqOut = magSqNoFma512(_mm512_maskz_loadu_ps(mk1, &fin[2*(i-1)]),
+          _mm512_maskz_loadu_ps(mk2, &fin[2*(i-1)+16]));
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqOut))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm512_mask_storeu_ps(&out[i], mask16(std::min(n, 8)),
+          _mm512_castps256_ps512(_mm256_div_ps(one, den)));
+      if(n>8)
+      {
+        diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_castpd_ps(
+            _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1))),
+            _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(
+            _mm512_castps_pd(sqOut), 1)))));
+        winSq = _mm512_add_pd(sumSq, diff);
+        den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+        if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+        _mm512_mask_storeu_ps(&out[i+8], mask16(n-8),
+            _mm512_castps256_ps512(_mm256_div_ps(one, den)));
+      }
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void slidingNormSqAvx2(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m256 ld;
+    __m128 re, im, den;
+    __m256d sqIn, sqOut, winSq;
+    // puts the 4 real parts in the low half and the imaginary parts in the
+    // high half
+    const __m256i deint = _mm256_setr_epi32(0,2,4,6,1,3,5,7);
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sum of |in|^2 over the first window, in double
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 complex elements per register, the last masked
+    {
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*i],
+          _mm256_load_si256(reinterpret_cast<__m256i const *>(
+          masks[std::min(win-i, 4)<<1]))), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sumSq = _mm256_add_pd(sumSq, _mm256_cvtps_pd(magSqNoFma128(re, im)));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm256_set1_pd(sSq);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 leave it
+    for(i=1; i<len-3; i+=4)
+    {
+      ld = _mm256_permutevar8x32_ps(_mm256_loadu_ps(&fin[2*(i+win-1)]), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sqIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_permutevar8x32_ps(_mm256_loadu_ps(&fin[2*(i-1)]), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sqOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      // the changes to the sum since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carries into the next register
+      // (note: max_ps returns the second operand on NaN, so a NaN sum gives
+      // NaN)
+      sqIn = prefixSumPdAvx2(_mm256_sub_pd(sqIn, sqOut));
+      winSq = _mm256_add_pd(sumSq, sqIn);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute4x64_pd(sqIn, 0xff));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 4)
+    if(i<len)
+    {
+      // note masks[] has 2 entries per complex element
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[(len-i)<<1]));
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*(i+win-1)],
+          msk), deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sqIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_permutevar8x32_ps(_mm256_maskload_ps(&fin[2*(i-1)], msk),
+          deint);
+      re = _mm256_castps256_ps128(ld);
+      im = _mm256_extractf128_ps(ld, 1);
+      sqOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      winSq = _mm256_add_pd(sumSq, prefixSumPdAvx2(_mm256_sub_pd(sqIn,
+          sqOut)));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i])),
+          _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void slidingNormSqAvx(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * const fin = reinterpret_cast<float const *>(in);
+    __m256 ld;
+    __m128 re, im, den;
+    __m256d sqIn, sqOut, winSq;
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sum of |in|^2 over the first window, in double
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=4) // 4 complex elements per register, the last masked
+    {
+      ld = _mm256_maskload_ps(&fin[2*i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(win-i, 4)<<1])));
+      // real and imaginary parts of the two halves
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sumSq = _mm256_add_pd(sumSq, _mm256_cvtps_pd(magSqNoFma128(re, im)));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm256_set1_pd(sSq);
+    // 4 outputs per register: elements i+win-1 to i+win+2 enter the window
+    // and i-1 to i+2 leave it
+    for(i=1; i<len-3; i+=4)
+    {
+      ld = _mm256_loadu_ps(&fin[2*(i+win-1)]);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sqIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_loadu_ps(&fin[2*(i-1)]);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sqOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      // the changes to the sum since output i-1 and the window sums of
+      // outputs i to i+3, the last of which carries into the next register
+      // ([v3,v3 | v3,v3] from permute2f128 and permute_pd; note: max_ps
+      // returns the second operand on NaN, so a NaN sum gives NaN)
+      sqIn = prefixSumPdAvx(_mm256_sub_pd(sqIn, sqOut));
+      winSq = _mm256_add_pd(sumSq, sqIn);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute_pd(
+          _mm256_permute2f128_pd(sqIn, sqIn, 0x11), 0xf));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+    }
+    // handle the remaining outputs (fewer than 4)
+    if(i<len)
+    {
+      // note masks[] has 2 entries per complex element
+      const __m256i msk = _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[(len-i)<<1]));
+      ld = _mm256_maskload_ps(&fin[2*(i+win-1)], msk);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sqIn = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      ld = _mm256_maskload_ps(&fin[2*(i-1)], msk);
+      re = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0x88);
+      im = _mm_shuffle_ps(_mm256_castps256_ps128(ld),
+          _mm256_extractf128_ps(ld, 1), 0xdd);
+      sqOut = _mm256_cvtps_pd(magSqNoFma128(re, im));
+      winSq = _mm256_add_pd(sumSq, prefixSumPdAvx(_mm256_sub_pd(sqIn,
+          sqOut)));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(
+          reinterpret_cast<__m128i const *>(masks[len-i])),
+          _mm_div_ps(one, den));
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  inline void slidingNormSqDefault(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    complex<float> const * endptr = &in[win-1];
+    double sum = 0.0;   // sliding sum of mag. sq.
+    float val;   // temporary output holder to avoid overwriting input
+    float den;   // divisor: max(S, eps), or its square root
+    // compute initial sum over the window, except for last sample (the
+    // magnitudes squared are floats, which add and subtract exactly in
+    // double, see magSqNoFma)
+    for(int i=0; i<win-1; ++i) sum += magSqNoFma(in[i]);
+    // slide the window, dropping old values and adding new
+    for(int i=0; i<len; ++i)
+    {
+      sum += magSqNoFma(*endptr);
+      den = std::max(static_cast<float>(sum), eps);
+      if constexpr (INV_SQRT) den = std::sqrt(den);
+      // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+      // Newton-Raphson step, which gives NaN for 0 and INF
+      __asm__("" : "+x"(den));
+      val = 1.0f/den;
+      sum -= magSqNoFma(in[i]);
+      out[i] = val;
+      ++endptr;
+    }
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx512f"), __always_inline__))
+  inline void slidingNormSq512(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m512 ldIn, ldOut, ldNext, sqIn, sqOut;
+    __m256 den;
+    __m512d diff, winSq;
+    // index of the last lane, hidden from the optimizer since icpx otherwise
+    // turns the broadcast permute into 2 shuffles
+    __m512i last = _mm512_set1_epi64(7);
+    __asm__("" : "+v"(last));
+    const __m256 ep = _mm256_set1_ps(eps);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    // sum of the squares (rounded to float) over the first window, in double
+    __m512d sumSq = _mm512_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=16) // 16 elements per register, the last masked
+    {
+      ldIn = _mm512_maskz_loadu_ps(mask16(std::min(win-i, 16)), &in[i]);
+      sqIn = _mm512_mul_ps(ldIn, ldIn);
+      sumSq = _mm512_add_pd(sumSq, _mm512_add_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(_mm256_castpd_ps(
+          _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1)))));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    const double sSq = _mm512_reduce_add_pd(sumSq);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm512_set1_pd(sSq);
+    // 16 outputs per register: elements i+win-1 to i+win+14 enter the window
+    // and i-1 to i+14 (ldOut, loaded the register before) leave it
+    ldOut = _mm512_maskz_loadu_ps(mask16(std::min(len-1, 16)), &in[0]);
+    for(i=1; i<len-15; i+=16)
+    {
+      ldIn = _mm512_loadu_ps(&in[i+win-1]);
+      ldNext = _mm512_maskz_loadu_ps(mask16(std::min(len-16-i, 16)),
+          &in[i+15]);
+      sqIn = _mm512_mul_ps(ldIn, ldIn);
+      sqOut = _mm512_mul_ps(ldOut, ldOut);
+      // outputs i to i+7: the changes to the sum since output i-1, whose
+      // last carries into the next register (note: max_ps returns the second
+      // operand on NaN, so a NaN sum gives NaN)
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqOut))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i], _mm256_div_ps(one, den));
+      // outputs i+8 to i+15
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_castpd_ps(
+          _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1))),
+          _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(
+          _mm512_castps_pd(sqOut), 1)))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm256_storeu_ps(&out[i+8], _mm256_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 16), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const int n = len-i;
+      ldIn = _mm512_maskz_loadu_ps(mask16(n), &in[i+win-1]);
+      sqIn = _mm512_mul_ps(ldIn, ldIn);
+      sqOut = _mm512_mul_ps(ldOut, ldOut);
+      diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqIn)), _mm512_cvtps_pd(
+          _mm512_castps512_ps256(sqOut))));
+      winSq = _mm512_add_pd(sumSq, diff);
+      sumSq = _mm512_add_pd(sumSq, _mm512_permutexvar_pd(last, diff));
+      den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+      _mm512_mask_storeu_ps(&out[i], mask16(std::min(n, 8)),
+          _mm512_castps256_ps512(_mm256_div_ps(one, den)));
+      if(n>8)
+      {
+        diff = prefixSumPd512(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_castpd_ps(
+            _mm512_extractf64x4_pd(_mm512_castps_pd(sqIn), 1))),
+            _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(
+            _mm512_castps_pd(sqOut), 1)))));
+        winSq = _mm512_add_pd(sumSq, diff);
+        den = _mm256_max_ps(ep, _mm512_cvtpd_ps(winSq));
+        if constexpr (INV_SQRT) den = _mm256_sqrt_ps(den);
+        _mm512_mask_storeu_ps(&out[i+8], mask16(n-8),
+            _mm512_castps256_ps512(_mm256_div_ps(one, den)));
+      }
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx2,fma"), __always_inline__))
+  inline void slidingNormSqAvx2(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m256 ldIn, ldOut, ldNext, sqIn, sqOut;
+    __m128 den;
+    __m256d diff, winSq;
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sum of the squares (rounded to float) over the first window, in double
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=8) // 8 elements per register, the last masked
+    {
+      ldIn = _mm256_maskload_ps(&in[i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(win-i, 8)])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sumSq = _mm256_add_pd(sumSq, _mm256_add_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqIn, 1))));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm256_set1_pd(sSq);
+    // 8 outputs per register of floats, 4 per register of doubles: elements
+    // i+win-1 to i+win+6 enter the window and i-1 to i+6 (ldOut, loaded the
+    // register before) leave it
+    ldOut = _mm256_maskload_ps(&in[0], _mm256_load_si256(
+        reinterpret_cast<__m256i const *>(masks[std::min(len-1, 8)])));
+    for(i=1; i<len-7; i+=8)
+    {
+      ldIn = _mm256_loadu_ps(&in[i+win-1]);
+      ldNext = _mm256_maskload_ps(&in[i+7], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(len-8-i, 8)])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sqOut = _mm256_mul_ps(ldOut, ldOut);
+      // outputs i to i+3: the changes to the sum since output i-1, whose
+      // last carries into the next register (note: max_ps returns the second
+      // operand on NaN, so a NaN sum gives NaN)
+      diff = prefixSumPdAvx2(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqOut))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute4x64_pd(diff, 0xff));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+      // outputs i+4 to i+7
+      diff = prefixSumPdAvx2(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqIn, 1)), _mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqOut, 1))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute4x64_pd(diff, 0xff));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i+4], _mm_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 8), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const int n = len-i;
+      ldIn = _mm256_maskload_ps(&in[i+win-1], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[n])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sqOut = _mm256_mul_ps(ldOut, ldOut);
+      diff = prefixSumPdAvx2(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqOut))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute4x64_pd(diff, 0xff));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(reinterpret_cast<__m128i
+          const *>(masks[std::min(n, 4)])), _mm_div_ps(one, den));
+      if(n>4)
+      {
+        diff = prefixSumPdAvx2(_mm256_sub_pd(_mm256_cvtps_pd(
+            _mm256_extractf128_ps(sqIn, 1)), _mm256_cvtps_pd(
+            _mm256_extractf128_ps(sqOut, 1))));
+        winSq = _mm256_add_pd(sumSq, diff);
+        den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+        if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+        _mm_maskstore_ps(&out[i+4], _mm_load_si128(reinterpret_cast<__m128i
+            const *>(masks[n-4])), _mm_div_ps(one, den));
+      }
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  __attribute__((__target__("avx"), __always_inline__))
+  inline void slidingNormSqAvx(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    __m256 ldIn, ldOut, ldNext, sqIn, sqOut;
+    __m128 den;
+    __m256d diff, winSq;
+    const __m128 ep = _mm_set1_ps(eps);
+    const __m128 one = _mm_set1_ps(1.0f);
+    // sum of the squares (rounded to float) over the first window, in double
+    __m256d sumSq = _mm256_setzero_pd();
+    int i = 0;
+    for(; i<win; i+=8) // 8 elements per register, the last masked
+    {
+      ldIn = _mm256_maskload_ps(&in[i], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(win-i, 8)])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sumSq = _mm256_add_pd(sumSq, _mm256_add_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqIn, 1))));
+    }
+    // output 0 from the first window's sum, which then carries into the next
+    // outputs; it is stored last, since with out on top of in, out[0]
+    // overlaps in[0], which leaves the window at output 1
+    alignas(32) double lanes[4];
+    _mm256_store_pd(lanes, sumSq);
+    const double sSq = (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    float den0 = std::max(static_cast<float>(sSq), eps);
+    if constexpr (INV_SQRT) den0 = std::sqrt(den0);
+    // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+    // Newton-Raphson step, which gives NaN for 0 and INF
+    __asm__("" : "+x"(den0));
+    const float out0 = 1.0f/den0;
+    sumSq = _mm256_set1_pd(sSq);
+    // 8 outputs per register of floats, 4 per register of doubles: elements
+    // i+win-1 to i+win+6 enter the window and i-1 to i+6 (ldOut, loaded the
+    // register before) leave it
+    ldOut = _mm256_maskload_ps(&in[0], _mm256_load_si256(
+        reinterpret_cast<__m256i const *>(masks[std::min(len-1, 8)])));
+    for(i=1; i<len-7; i+=8)
+    {
+      ldIn = _mm256_loadu_ps(&in[i+win-1]);
+      ldNext = _mm256_maskload_ps(&in[i+7], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[std::min(len-8-i, 8)])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sqOut = _mm256_mul_ps(ldOut, ldOut);
+      // outputs i to i+3: the changes to the sum since output i-1, whose
+      // last carries into the next register (note: max_ps returns the second
+      // operand on NaN, so a NaN sum gives NaN)
+      diff = prefixSumPdAvx(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqOut))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute_pd(
+          _mm256_permute2f128_pd(diff, diff, 0x11), 0xf));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i], _mm_div_ps(one, den));
+      // outputs i+4 to i+7
+      diff = prefixSumPdAvx(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqIn, 1)), _mm256_cvtps_pd(
+          _mm256_extractf128_ps(sqOut, 1))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute_pd(
+          _mm256_permute2f128_pd(diff, diff, 0x11), 0xf));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_storeu_ps(&out[i+4], _mm_div_ps(one, den));
+      ldOut = ldNext;
+    }
+    // handle the remaining outputs (fewer than 8), whose leaving elements
+    // ldOut already holds
+    if(i<len)
+    {
+      const int n = len-i;
+      ldIn = _mm256_maskload_ps(&in[i+win-1], _mm256_load_si256(
+          reinterpret_cast<__m256i const *>(masks[n])));
+      sqIn = _mm256_mul_ps(ldIn, ldIn);
+      sqOut = _mm256_mul_ps(ldOut, ldOut);
+      diff = prefixSumPdAvx(_mm256_sub_pd(_mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqIn)), _mm256_cvtps_pd(
+          _mm256_castps256_ps128(sqOut))));
+      winSq = _mm256_add_pd(sumSq, diff);
+      sumSq = _mm256_add_pd(sumSq, _mm256_permute_pd(
+          _mm256_permute2f128_pd(diff, diff, 0x11), 0xf));
+      den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+      if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+      _mm_maskstore_ps(&out[i], _mm_load_si128(reinterpret_cast<__m128i
+          const *>(masks[std::min(n, 4)])), _mm_div_ps(one, den));
+      if(n>4)
+      {
+        diff = prefixSumPdAvx(_mm256_sub_pd(_mm256_cvtps_pd(
+            _mm256_extractf128_ps(sqIn, 1)), _mm256_cvtps_pd(
+            _mm256_extractf128_ps(sqOut, 1))));
+        winSq = _mm256_add_pd(sumSq, diff);
+        den = _mm_max_ps(ep, _mm256_cvtpd_ps(winSq));
+        if constexpr (INV_SQRT) den = _mm_sqrt_ps(den);
+        _mm_maskstore_ps(&out[i+4], _mm_load_si128(reinterpret_cast<__m128i
+            const *>(masks[n-4])), _mm_div_ps(one, den));
+      }
+    }
+    out[0] = out0;
+    return;
+  }
+  template<bool INV_SQRT>
+  inline void slidingNormSqDefault(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    if(len<=0 || win<=0) return;
+    float const * endptr = &in[win-1];
+    double sum = 0.0;   // sliding sum of squares
+    float val;   // temporary output holder to avoid overwriting input
+    float den;   // divisor: max(S, eps), or its square root
+    // compute initial sum over the window, except for last sample (the
+    // squares are floats, which add and subtract exactly in double)
+    for(int i=0; i<win-1; ++i) sum += in[i]*in[i];
+    // slide the window, dropping old values and adding new
+    for(int i=0; i<len; ++i)
+    {
+      sum += (*endptr)*(*endptr);
+      den = std::max(static_cast<float>(sum), eps);
+      if constexpr (INV_SQRT) den = std::sqrt(den);
+      // the empty asm keeps icpx from turning 1/sqrt into an rsqrt and a
+      // Newton-Raphson step, which gives NaN for 0 and INF
+      __asm__("" : "+x"(den));
+      val = 1.0f/den;
+      sum -= in[i]*in[i];
+      out[i] = val;
+      ++endptr;
+    }
+    return;
+  }
+
   // normalization for magnitude squared, complex data, with mean removal
-  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
-      const int win, const double mscale, float * const out);
-  
-  // normalization for magnitude squared, real data, with mean removal
-  inline void slidingNormSqInvr(float const * const in, const int len,
-      const int win, const double mscale, float * const out);
-  
-  // normalization for magnitude squared, complex data, without mean removal
-  inline void slidingNormSqInvr(complex<float> const * const in, const int len,
-      const int win, float * const out);
-  
-  // normalization for magnitude squared, real data, without mean removal
-  inline void slidingNormSqInvr(float const * const in, const int len,
-      const int win, float * const out);
-  
-  // normalization for magnitude squared, complex data with pre-computed mag sq
-  // and mean removal
-  inline void slidingNormSqInvr(float const * const magsq,
-      complex<float> const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  
-  // normalization for magnitude squared, real data with pre-computed mag sq
-  // and mean removal
-  inline void slidingNormSqInvr(float const * const magsq,
-      float const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  
-  // normalization for magnitude squared, real or complex data with
-  // pre-computed mag sq, without mean removal
-  inline void slidingNormSqInvr(float const * const magsq, const int len,
-      const int win, float * const out);
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingVarInv(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVar512<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingVarInv(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarAvx2<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingVarInv(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarAvx<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingVarInv(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarDefault<false>(in, len, win, out, eps);
+    return;
+  }
 
   // normalization for magnitude, complex data, with mean removal
-  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
-      const int len, const int win, const double mscale, float * const out);
-  
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingVarInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVar512<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingVarInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarAvx2<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingVarInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarAvx<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingVarInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingVarDefault<true>(in, len, win, out, eps);
+    return;
+  }
+
+  // normalization for magnitude squared, real data, with mean removal
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingVarInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVar512<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingVarInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarAvx2<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingVarInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarAvx<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingVarInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarDefault<false>(in, len, win, out, eps);
+    return;
+  }
+
   // normalization for magnitude, real data, with mean removal
-  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
-      const int win, const double mscale, float * const out);
-  
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingVarInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVar512<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingVarInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarAvx2<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingVarInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarAvx<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingVarInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingVarDefault<true>(in, len, win, out, eps);
+    return;
+  }
+
+  // normalization for magnitude squared, complex data, without mean removal
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingNormSqInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSq512<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingNormSqInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx2<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingNormSqInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingNormSqInv(complex<float> const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqDefault<false>(in, len, win, out, eps);
+    return;
+  }
+
   // normalization for magnitude, complex data, without mean removal
-  inline void slidingNormSqInvrSqrt(complex<float> const * const in,
-      const int len, const int win, float * const out);
-  
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingNormSqInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingNormSq512<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingNormSqInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx2<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingNormSqInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingNormSqInvSqrt(complex<float> const * const in,
+      const int len, const int win, float * const out, const float eps)
+  {
+    slidingNormSqDefault<true>(in, len, win, out, eps);
+    return;
+  }
+
+  // normalization for magnitude squared, real data, without mean removal
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingNormSqInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSq512<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingNormSqInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx2<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingNormSqInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx<false>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingNormSqInv(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqDefault<false>(in, len, win, out, eps);
+    return;
+  }
+
   // normalization for magnitude, real data, without mean removal
-  inline void slidingNormSqInvrSqrt(float const * const in, const int len,
-      const int win, float * const out);
-  
-  // normalization for magnitude, complex data with pre-computed mag sq
-  // and mean removal
-  inline void slidingNormSqInvrSqrt(float const * const magsq,
-      complex<float> const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  
-  // normalization for magnitude, real data with pre-computed mag sq
-  // and mean removal
-  inline void slidingNormSqInvrSqrt(float const * const magsq,
-      float const * const in, const int len, const int win,
-      const double mscale, float * const out);
-  
-  // normalization for magnitude, real or complex data with pre-computed
-  // mag sq, without mean removal
-  inline void slidingNormSqInvrSqrt(float const * const magsq, const int len,
-      const int win, float * const out);
+  #if !defined(DISABLE_AVX512) // AVX512
+  __attribute__((__target__("avx512f")))
+  inline void slidingNormSqInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSq512<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX512
+  #if !defined(DISABLE_AVX2) // AVX2
+  __attribute__((__target__("avx2,fma")))
+  inline void slidingNormSqInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx2<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX2
+  #if !defined(DISABLE_AVX) // AVX
+  __attribute__((__target__("avx")))
+  inline void slidingNormSqInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqAvx<true>(in, len, win, out, eps);
+    return;
+  }
+  #endif // end AVX
+  __attribute__((__target__("default"))) // default
+  inline void slidingNormSqInvSqrt(float const * const in, const int len,
+      const int win, float * const out, const float eps)
+  {
+    slidingNormSqDefault<true>(in, len, win, out, eps);
+    return;
+  }
   
 
   // Compute in[i]/max(1-in[i], eps)
