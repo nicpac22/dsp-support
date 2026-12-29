@@ -3203,35 +3203,6 @@ namespace EVM
     return sum2;
   }
 
-  // Returns the sum of all lanes, in every lane (of all the complex elements,
-  // in every complex element, for T = complex<float>)
-  //    T = type of the elements, complex<float> or float
-  //    in = input register
-  //    EVM::slideTotal512, slideTotalAvx = sum of the lanes
-  template<class T>
-  __attribute__((__target__("avx512f"), __always_inline__))
-  inline __m512d slideTotal512(__m512d in)
-  {
-    in = _mm512_add_pd(in, _mm512_shuffle_f64x2(in, in, 0x4e));
-    in = _mm512_add_pd(in, _mm512_shuffle_f64x2(in, in, 0xb1));
-    if constexpr (std::is_same<T, float>::value)
-    {
-      in = _mm512_add_pd(in, _mm512_permute_pd(in, 0x55));
-    }
-    return in;
-  }
-  template<class T>
-  __attribute__((__target__("avx"), __always_inline__))
-  inline __m256d slideTotalAvx(__m256d in)
-  {
-    in = _mm256_add_pd(in, _mm256_permute2f128_pd(in, in, 0x01));
-    if constexpr (std::is_same<T, float>::value)
-    {
-      in = _mm256_add_pd(in, _mm256_permute_pd(in, 0x5));
-    }
-    return in;
-  }
-
   // Returns the register of 4 values that starts REM values before the end of
   // cur and goes on into next (next itself for REM = 0).  For AVX2 cur and
   // next are first passed through slideTurnAvx2, which does the shuffle that
@@ -3364,7 +3335,8 @@ namespace EVM
   // Moves the running sum of the input forward by a register of outputs and
   // returns its magnitude squared, |sum of in|^2, for each output.  The sum
   // is kept interleaved for complex data, and holds the last 4 outputs
-  // (AVX512) or 2 (AVX2/AVX) of the previous call.
+  // (AVX512) or 2 (AVX2/AVX) of the previous call.  With zeros for the elements
+  // that leave it adds up the first window.
   //    T = type of the input elements, complex<float> or float
   //    inLo, inHi = elements that enter the window, from slideLoad
   //    outLo, outHi = elements that leave the window, from slideLoad
@@ -42464,19 +42436,21 @@ namespace EVM
     state.ep = _mm256_set1_ps(eps);
     state.scale = _mm256_set1_ps(SLIDING_INV_BIAS);
     __m512d inLo, inHi;
-    // The first window but its last element, in registers that end there (the
-    // lanes before in[0] are 0): the sum of the elements for the mean, and the
-    // sums over the last 8 |in|^2 for the first block's suffix sums
+    // The first window but its last element, in registers that end there (only
+    // the first can start before in[0], those lanes are 0): the running sum of
+    // the elements for the mean, with none leaving yet, and the sums over the
+    // last 8 |in|^2 for the first block's suffix sums
     for(int pos=(rem>1 ? -8 : 0); pos<block; pos+=8)
     {
       const int idx = pos+rem-1; // element in lane 0
-      slideLoadPart512(in, idx, std::max(-idx, 0), 8, inLo, inHi);
+      if(idx<0) slideLoadPart512(in, idx, -idx, 8, inLo, inHi);
+      else slideLoad512(in, idx, inLo, inHi);
       const __m512d last8 = slideLast512(slideMagSq512<T>(inLo, inHi),
           state.prev1, state.prev2, state.prev4);
       if(pos>=0) _mm512_store_pd(&work[pos], last8);
-      state.mean = _mm512_add_pd(state.mean, _mm512_add_pd(inLo, inHi));
+      slideMeanSq512<T>(inLo, inHi, _mm512_setzero_pd(), _mm512_setzero_pd(),
+          state.meanPrev1, state.meanPrev2, state.meanPrev4, state.mean);
     }
-    state.mean = slideTotal512<T>(state.mean);
     slideLoadPart512(in, -1, 1, 8, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
@@ -42568,13 +42542,14 @@ namespace EVM
     for(int pos=(rem>1 ? -4 : 0); pos<block; pos+=4)
     {
       const int idx = pos+rem-1; // element in lane 0
-      slideLoadPartAvx(in, idx, std::max(-idx, 0), 4, inLo, inHi);
+      if(idx<0) slideLoadPartAvx(in, idx, -idx, 4, inLo, inHi);
+      else slideLoadAvx(in, idx, inLo, inHi);
       const __m256d last4 = slideLastAvx2(slideMagSqAvx2<T>(inLo, inHi),
           state.prev1, state.prev2);
       if(pos>=0) _mm256_store_pd(&work[pos], last4);
-      state.mean = _mm256_add_pd(state.mean, _mm256_add_pd(inLo, inHi));
+      slideMeanSqAvx2<T>(inLo, inHi, _mm256_setzero_pd(),
+          _mm256_setzero_pd(), state.meanPrev1, state.meanPrev2, state.mean);
     }
-    state.mean = slideTotalAvx<T>(state.mean);
     slideLoadPartAvx(in, -1, 1, 4, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
@@ -42666,13 +42641,14 @@ namespace EVM
     for(int pos=(rem>1 ? -4 : 0); pos<block; pos+=4)
     {
       const int idx = pos+rem-1; // element in lane 0
-      slideLoadPartAvx(in, idx, std::max(-idx, 0), 4, inLo, inHi);
+      if(idx<0) slideLoadPartAvx(in, idx, -idx, 4, inLo, inHi);
+      else slideLoadAvx(in, idx, inLo, inHi);
       const __m256d last4 = slideLastAvx(slideMagSqAvx<T>(inLo, inHi),
           state.prev1, state.prev2);
       if(pos>=0) _mm256_store_pd(&work[pos], last4);
-      state.mean = _mm256_add_pd(state.mean, _mm256_add_pd(inLo, inHi));
+      slideMeanSqAvx<T>(inLo, inHi, _mm256_setzero_pd(),
+          _mm256_setzero_pd(), state.meanPrev1, state.meanPrev2, state.mean);
     }
-    state.mean = slideTotalAvx<T>(state.mean);
     slideLoadPartAvx(in, -1, 1, 4, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
@@ -42751,9 +42727,10 @@ namespace EVM
     for(int pos=(rem>1 ? -16 : 0); pos<block; pos+=16)
     {
       const int idx = pos+rem-1; // element in lane 0
-      const __m512 last16 = slideLastPs512(slideMagSqPartPs512(in, idx,
-          std::max(-idx, 0), 16), state.prev1, state.prev2, state.prev4,
-          state.prev8);
+      const __m512 magSq = (idx<0) ? slideMagSqPartPs512(in, idx, -idx, 16) :
+          slideMagSqPs512(in, idx);
+      const __m512 last16 = slideLastPs512(magSq, state.prev1, state.prev2,
+          state.prev4, state.prev8);
       if(pos>=0) _mm512_store_ps(&work[pos], last16);
     }
     for(int idx=0; idx<len; )
@@ -42828,8 +42805,10 @@ namespace EVM
     for(int pos=(rem>1 ? -8 : 0); pos<block; pos+=8)
     {
       const int idx = pos+rem-1; // element in lane 0
-      const __m256 last8 = slideLastPsAvx2(slideMagSqPartPsAvx2(in, idx,
-          std::max(-idx, 0), 8), state.prev1, state.prev2, state.prev4);
+      const __m256 magSq = (idx<0) ? slideMagSqPartPsAvx2(in, idx, -idx, 8) :
+          slideMagSqPsAvx2(in, idx);
+      const __m256 last8 = slideLastPsAvx2(magSq, state.prev1, state.prev2,
+          state.prev4);
       if(pos>=0) _mm256_store_ps(&work[pos], last8);
     }
     for(int idx=0; idx<len; )
