@@ -1034,27 +1034,30 @@ static void checkExpand(const char* name, const double tol,
 // the end faults, and the fault is caught and reported.
 //==============================================================================
 #if defined(__unix__)
-// input buffers that end at an inaccessible page
+// input buffers between two inaccessible pages
 static sigjmp_buf gFaultJmp;
 static void onFault(int) { siglongjmp(gFaultJmp, 1); }
 struct GuardedBuf
 {
   char*  base;
   size_t bytes;
-  float* end;  // first float of the inaccessible page
+  float* begin; // first float after the inaccessible page in front
+  float* end;   // first float of the inaccessible page at the end
   explicit GuardedBuf(const size_t nfloats)
   {
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const size_t data = (nfloats*sizeof(float) + page - 1)/page*page;
-    bytes = data + page;
+    bytes = page + data + page;
     base  = static_cast<char*>(mmap(NULL, bytes, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if(base == MAP_FAILED || mprotect(base + data, page, PROT_NONE) != 0)
+    if(base == MAP_FAILED || mprotect(base, page, PROT_NONE) != 0 ||
+       mprotect(base + page + data, page, PROT_NONE) != 0)
     {
       printf("mmap/mprotect failed\n");
       exit(1);
     }
-    end = reinterpret_cast<float*>(base + data);
+    begin = reinterpret_cast<float*>(base + page);
+    end = reinterpret_cast<float*>(base + page + data);
   }
   ~GuardedBuf() { munmap(base, bytes); }
 };
@@ -2661,53 +2664,87 @@ static void checkFirst(const char* name, const bool greater, FEVM runEvm)
 // the variance times win of in[i] to in[i+win-1] (computed in long double
 // from the floats in two passes, the mean and then the sum of |in - mean|^2),
 // or the sum S of |in|^2 over the window without removeMean.
-// The functions round each |in|^2 to float (within 2^-23 of it, with or
-// without FMA) and keep the sums in double, so the bound, relative to the
-// expected value, is
-//     (2*S/V + 3)*2^-24 + 2^-50*n*Smax/V
-// with S the window's sum of |in|^2: the cancellation in S - |sum in|^2/win
-// scales the float |in|^2's error by S/V, and V, its square root and the
-// inverse are rounded to float (the square root halves the error carried
-// from V, so with invSqrt the bound is (S/V + 3)*2^-24 + 2^-51*n*Smax/V).
-// The last term covers the sums' own rounding: adding and subtracting floats
-// in double is exact unless a value is far smaller than the sum (n is the
-// number of elements the call has added so far, Smax its largest window sum).
-// Where that error, (2*S + 3*V)*2^-24 + 2^-50*n*Smax, is half of V or more
-// (with real data on a DC offset, two nearly equal values make V tiny next
-// to S), V may come out as 0 or below, and the output only has to be at
-// least the inverse of V plus that error (or of eps), and not NaN.
-// The data are noise, noise on a DC offset of 30 times its rms, a slow tone 30
-// times the noise, small noise with eps = 0.5 (so that most outputs are
-// 1/eps), constant runs (where V is 0 but the float |in|^2 may leave a
-// rounding error of either sign: those outputs only have to be positive and
-// not NaN), and bursts 80 dB above the noise with runs of zeros longer than a
-// window on both sides, and a burst at the start of the buffer (in the
-// first window, whose sums the SIMD versions compute in a separate loop)
-// followed by zeros (real data: the real parts of the same sets).  None has
-// real or imaginary parts near 0, so their sums
-// are exact if each element's float |in|^2 is the same when it enters and
-// when it leaves the window, and every all-zero window must give exactly
-// 1/eps (bit test; with invSqrt 1/sqrt(eps), a square root and a divide each
-// rounded once, as the functions compute it).
-// Each data set runs for windows 1 to 500 and every length up to 40 plus
-// longer ones (every remainder for 4- and 8-output registers), from 3 start
-// positions, out of place, in place (out on top of in) and, on unix-like
-// systems, with the input ending right before a PROT_NONE page.  The output
+// The functions bias their last step down, so an output may never be above
+// that value (to within the long double sums' own error), and it may be at
+// most 6*2^-24 below the value for V + eV: 3*2^-24 from the bias, and one
+// rounding each for V, its square root and the inverse.  Without removeMean
+// AVX512 and AVX2 sum in float, with a bias of (win/8+10)*2^-24 for as many
+// roundings, and the bound is twice that (constant runs come close, as every
+// add rounds the same way there).  eV is what V can be too large by: S*2^-41
+// for the bias of the mean term and the sums' rounding in double, and
+// 2^-51*n*sqrt(S*Smax) for the rounding left in the mean's running sum (n is
+// the number of elements the call has added so far, Smax its largest window
+// sum).
+// The data are noise, noise on a DC offset of 30 and of 3000 times its rms, a
+// slow tone 30 times the noise, small noise with eps = 0.5 (so that most
+// outputs are 1/eps), constant runs (where V is 0), bursts 80 dB above the
+// noise with runs of zeros on both sides, a burst at the start of the buffer
+// followed by zeros, and bursts 100 and 140 dB above noise right next to them
+// (real data: the real parts of the same sets).  The last two are what a
+// running sum of |in|^2 fails: the bursts leave a rounding error in it that is
+// not small next to the noise.  An all-zero window must give exactly the
+// biased 1/eps (1/sqrt(eps) with invSqrt, a square root and a divide each
+// rounded once, as the functions compute it; bit test).
+// Each data set runs for windows 1 to 500, and one longer than SLIDING_STACK
+// (work buffer from the heap), and every length up to 40 (every remainder for
+// 4-, 8- and 16-output registers) plus longer ones, the last longer than any
+// window so that every work buffer is filled and used again.  They run from 3
+// start positions, out of place, in place (out on top of in) and, on unix-like
+// systems, with the input ending right before a PROT_NONE page and (the first
+// data set) starting right after one.  The output
 // buffer is filled with a NaN sentinel matched by its bit pattern, so a write
 // past out[len-1] shows up, and len <= 0 or win <= 0 must write nothing.
 // Last, a NaN, an infinity (real or imaginary part) or a value whose |in|^2
-// overflows goes to every position at lengths 1 to 40: the outputs before the
-// first window that holds it must be right, and every later one NaN, except 0
-// while an overflowing value (or, without removeMean, an infinity) is in the
-// window (1/INF; with the mean removed an infinity gives INF - INF).
+// overflows a float goes to every position at lengths 1 to 40, out of place
+// and in place.  Every output whose window holds it must be NaN, except 0 for
+// an overflowing value (or, without removeMean, an infinity: 1/INF; with the
+// mean removed an infinity gives INF - INF).  The outputs before those must be
+// right, and so must the ones after them, except with removeMean, where the
+// mean is a running sum: after a NaN or infinity every output until
+// the end of the call must be NaN (so that all paths agree), and nothing is
+// asked of the outputs after an overflowing value (it is 195 dB above the
+// noise, more than the mean's running sum is made for).  Windows of 1 only run
+// this part without removeMean: the variance of one element is 0 whatever it
+// is, so a window of 1 has no use with the mean removed.
 //==============================================================================
-// 1/sqrt(v) as the functions compute it: the square root, then the divide,
-// each rounded to float (the empty asm keeps icpx from using an rsqrt)
-static float invSqrtF(const float v)
+// 1/v, or 1/sqrt(v), as the functions compute it: the square root, then the
+// divide into the biased 1, each rounded to float (the empty asm keeps icpx
+// from using an rsqrt)
+//    v = value to invert
+//    invSqrt = true for 1/sqrt
+//    bias = the function's biased 1
+//    slInvF = bias/v or bias/sqrt(v)
+static float slInvF(const float v, const bool invSqrt, const float bias)
 {
-  float s = std::sqrt(v);
+  float s = invSqrt ? std::sqrt(v) : v;
   __asm__("" : "+x"(s));
-  return 1.0f/s;
+  return bias/s;
+}
+
+// Checks one output against the exact V and the most V can be too large by
+//    got = output
+//    invSqrt = true for 1/sqrt
+//    V = exact variance times win, or sum of |in|^2
+//    eV = bound for how far the function's V can be above V
+//    eps = the function's eps argument
+//    bound = how far below the value for V + eV it can be, as a fraction
+//    worst = largest error so far as a fraction of the bound, updated here
+//    slWrong = true if got is NaN, above the exact value or too far below it
+static bool slWrong(const float got, const bool invSqrt, const long double V,
+                    const long double eV, const float eps, const double bound,
+                    double& worst)
+{
+  long double hi = std::max(V, static_cast<long double>(eps));
+  long double lo = std::max(V + eV, static_cast<long double>(eps));
+  if(invSqrt)
+  {
+    hi = std::sqrt(hi);
+    lo = std::sqrt(lo);
+  }
+  const double low = static_cast<double>(1 - got*lo);
+  if(bitsNan(got) || !(got*hi - 1 <= 0x1p-45L) || !(low <= bound)) return true;
+  worst = std::max(worst, low/bound);
+  return false;
 }
 
 // real and imaginary parts of a complex or real input value
@@ -2729,17 +2766,32 @@ static void checkSliding(const char* name, const bool invSqrt,
   long   compared = 0;
   int    nbad = 0, nshown = 0, nfault = 0;
   double worst = 0.0; // worst error as a fraction of the bound
-  long nlost = 0;      // outputs whose V is lost in the float |in|^2 rounding
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const uint32_t sentinel = floatBits(nan);
   std::mt19937 r(gRng());
   std::normal_distribution<float> gauss(0.0f, static_cast<float>(M_SQRT1_2));
   std::uniform_real_distribution<float> unif(0.0f, 1.0f);
-  const int wins[] = {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 100, 500};
+  const int longWin = EVM::SLIDING_STACK + 6; // work buffer from the heap
+  const int wins[] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 31,
+                      43, 64, 100, 500, longWin};
+  // shortest window that this path sums in float (0 if it doesn't)
+  const std::string lvl = EVM::getOptLevel();
+  const int floatWin = removeMean ? 0 : (lvl == "AVX512") ? 16 :
+      (lvl == "AVX2") ? 8 : 0;
+  auto biasOf = [floatWin](const int win) // the function's biased 1
+  {
+    return (floatWin > 0 && win >= floatWin) ? EVM::slideInvBiasPs(win) :
+        EVM::SLIDING_INV_BIAS;
+  };
+  auto boundOf = [floatWin](const int win) // see slWrong
+  {
+    return (floatWin > 0 && win >= floatWin) ? 2*(win/8 + 10)*0x1p-24 :
+        6*0x1p-24;
+  };
   std::vector<int> lens;
   for(int n=1; n<=40; ++n) lens.push_back(n);
-  for(const int n : {63, 64, 65, 100, 257, 1000}) lens.push_back(n);
-  const int maxWin = 500, maxLen = 1000, maxOff = 5;
+  for(const int n : {63, 64, 65, 100, 257, 1100}) lens.push_back(n);
+  const int maxWin = longWin, maxLen = 1100, maxOff = 5;
   const int N = maxLen + maxWin + maxOff;
 
   auto report = [&](const char* what, const int win, const int len,
@@ -2758,7 +2810,7 @@ static void checkSliding(const char* name, const bool invSqrt,
   // data sets
   struct Set { std::vector<C> x; float eps; const char* name; };
   std::vector<std::vector<TI> > xs;
-  std::vector<Set> sets(7);
+  std::vector<Set> sets(10);
   for(auto& st : sets) { st.x.resize(N); st.eps = 1e-30f; }
   sets[0].name = "noise";
   sets[1].name = "noise + DC";
@@ -2768,6 +2820,9 @@ static void checkSliding(const char* name, const bool invSqrt,
   sets[4].name = "noise with constant runs";
   sets[5].name = "bursts next to zeros";
   sets[6].name = "burst at the start, zeros";
+  sets[7].name = "100 dB bursts next to noise";
+  sets[8].name = "140 dB bursts next to noise";
+  sets[9].name = "noise + strong DC";
   for(int k=0; k<N; ++k)
   {
     const C nz(gauss(r), gauss(r));
@@ -2778,11 +2833,13 @@ static void checkSliding(const char* name, const bool invSqrt,
                           static_cast<float>(30*std::sin(ph)));
     sets[3].x[k] = 0.05f*nz;
     sets[4].x[k] = ((k/150)%2) ? C(0.3f, -0.7f) : nz;
+    const bool burst = (k%400) >= 150 && (k%400) < 210;
+    sets[7].x[k] = (burst ? 1e5f : 1.0f)*nz;
+    sets[8].x[k] = (burst ? 1e7f : 1.0f)*nz;
+    sets[9].x[k] = nz + C(3000.0f, 0.0f);
   }
   // noise (120), zeros (520), a burst 80 dB stronger (150), zeros (520),
-  // repeated; the zero runs are longer than any window, and every real and
-  // imaginary part is +-0.35 to 1.05 (+-3500 to 10500 in the bursts), so all
-  // the sums are exact
+  // repeated; the zero runs are longer than any window but the longest
   for(int k=0; k<N; ++k)
   {
     const int ph = k%1310;
@@ -2792,10 +2849,7 @@ static void checkSliding(const char* name, const bool invSqrt,
     else sets[5].x[k] = C((r()&1) ? re : -re, (r()&1) ? im : -im);
   }
   // a burst in the first window (150), zeros (550), then noise: the first
-  // window's sums come from a separate loop in the SIMD versions, and its
-  // elements leave the window in the main loop, so each element's |in|^2 has
-  // to come out the same in both, or the burst leaves a residue that shows in
-  // the zero windows and the noise after them
+  // window's sums come from a separate loop
   for(int k=0; k<N; ++k)
   {
     const float a = (k < 150) ? 1e4f : 1.0f;
@@ -2825,11 +2879,11 @@ static void checkSliding(const char* name, const bool invSqrt,
       // exact window sums: S = sum |x|^2, V = sum |x - mean|^2 (or S)
       const int nw = N - win + 1;
       std::vector<long double> S(nw), V(nw);
-      std::vector<char> zero(nw), cnst(nw);
+      std::vector<char> zero(nw);
       for(int p=0; p<nw; ++p)
       {
         long double mr = 0, mi = 0, s = 0;
-        bool allZero = true, allSame = true;
+        bool allZero = true;
         for(int k=p; k<p+win; ++k)
         {
           mr += slRe(x[k]);
@@ -2837,7 +2891,6 @@ static void checkSliding(const char* name, const bool invSqrt,
           s += static_cast<long double>(slRe(x[k]))*slRe(x[k]) +
                static_cast<long double>(slIm(x[k]))*slIm(x[k]);
           allZero = allZero && slRe(x[k]) == 0.0f && slIm(x[k]) == 0.0f;
-          allSame = allSame && x[k] == x[p];
         }
         mr /= win;
         mi /= win;
@@ -2851,15 +2904,13 @@ static void checkSliding(const char* name, const bool invSqrt,
         S[p] = s;
         V[p] = removeMean ? v : s;
         zero[p] = allZero;
-        // a constant window's variance is 0 up to the float |in|^2 rounding
-        cnst[p] = removeMean && allSame && !allZero;
       }
       for(int off=0; off<=maxOff; off+=(off ? 4 : 1)) // starts 0, 1, 5
       {
         for(const int len : lens)
         {
           if(off + len > nw) continue;
-          for(int mode=0; mode<3; ++mode)
+          for(int mode=0; mode<(si == 0 ? 4 : 3); ++mode)
           {
             TI const * in = &x[off];
             float* o = out.data();
@@ -2873,20 +2924,23 @@ static void checkSliding(const char* name, const bool invSqrt,
                 reinterpret_cast<float*>(buf.data())[k] = nan;
             }
 #if defined(__unix__)
-            else if(mode == 2) // input right before an inaccessible page
+            else if(mode >= 2) // input right before, or after, such a page
             {
-              TI* const g = reinterpret_cast<TI*>(guard.end) - (len+win-1);
+              TI* const g = (mode == 2) ?
+                  reinterpret_cast<TI*>(guard.end) - (len+win-1) :
+                  reinterpret_cast<TI*>(guard.begin);
               std::copy(x.begin() + off, x.begin() + off + len+win-1, g);
               in = g;
             }
 #else
-            else if(mode == 2) continue;
+            else if(mode >= 2) continue;
 #endif
             if(mode != 1) std::fill(out.begin(), out.end(), nan);
             if(filtRunGuarded([&]{ runEvm(in, len, win, o, st.eps); }))
             {
               ++nfault;
-              report("read past the end of the input (fault)", win, len, off,
+              report(mode == 3 ? "read before the input (fault)" :
+                     "read past the end of the input (fault)", win, len, off,
                      0, 0.0f, 0.0);
               continue;
             }
@@ -2899,46 +2953,21 @@ static void checkSliding(const char* name, const bool invSqrt,
               ++compared;
               if(zero[p])
               {
-                const float want = invSqrt ? invSqrtF(st.eps) : 1.0f/st.eps;
+                const float want = slInvF(st.eps, invSqrt, biasOf(win));
                 if(floatBits(got) != floatBits(want))
                   report(st.name, win, len, off, k, got, want);
                 continue;
               }
-              if(cnst[p])
+              // how far the function's V can be above the exact one
+              const long double eV = S[p]*0x1p-41L +
+                  0x1p-51L*(off+k+win)*std::sqrt(S[p]*smax);
+              if(slWrong(got, invSqrt, V[p], eV, st.eps, boundOf(win), worst))
               {
-                if(bitsNan(got) || !(got > 0.0f))
-                  report(st.name, win, len, off, k, got, 1.0/st.eps);
-                continue;
-              }
-              // V's own error bound: where it is half of V or more (two
-              // nearly equal real values on a DC offset, say), the float
-              // |in|^2 can leave V at 0 or below, and the output only has to
-              // be at least the inverse of the largest divisor it allows
-              const long double eV = (2*S[p] + 3*V[p])*0x1p-24 +
-                  0x1p-50*(off+k+win)*smax;
-              if(eV >= 0.5L*V[p])
-              {
-                ++nlost;
-                long double lo = std::max(V[p] + eV,
+                const long double v = std::max(V[p],
                     static_cast<long double>(st.eps));
-                if(invSqrt) lo = std::sqrt(lo);
-                if(bitsNan(got) || !(got*lo >= 1 - 0x1p-20))
-                  report(st.name, win, len, off, k, got,
-                         static_cast<double>(1/lo));
-                continue;
-              }
-              long double v = std::max(V[p],
-                  static_cast<long double>(st.eps));
-              if(invSqrt) v = std::sqrt(v);
-              const double bound = invSqrt ?
-                  (S[p]/V[p] + 3)*0x1p-24 + 0x1p-51*(off+k+win)*smax/V[p] :
-                  (2*S[p]/V[p] + 3)*0x1p-24 + 0x1p-50*(off+k+win)*smax/V[p];
-              const double err = std::fabs(static_cast<double>(got*v - 1));
-              if(bitsNan(got) || !(err <= bound))
                 report(st.name, win, len, off, k, got,
-                       static_cast<double>(1/v));
-              else
-                worst = std::max(worst, err/bound);
+                       static_cast<double>(1/(invSqrt ? std::sqrt(v) : v)));
+              }
             }
             // in place, the input floats past out[len-1] must be as they were
             if(mode == 1)
@@ -3002,74 +3031,71 @@ static void checkSliding(const char* name, const bool invSqrt,
   const C specials[] = {C(nan, 0.5f), C(inf, 0.5f), C(-inf, 0.5f),
                         C(0.5f, inf), C(3e19f, 0.5f)};
   const int kinds[] = {0, 1, 1, 1, 2};
-  for(const int win : {1, 2, 5, 8, 17})
+  for(const int win : {1, 2, 5, 8, 11, 16, 27})
   {
-    for(int len=1; len<=40; ++len)
+    if(removeMean && win == 1) continue; // V is always 0
+    // the exact sums of the windows without the special value
+    const int maxSpec = 40;
+    std::vector<long double> S(maxSpec), V(maxSpec);
+    long double smax = 0;
+    for(int k=0; k<maxSpec; ++k)
+    {
+      long double mr = 0, mi = 0, v = 0;
+      for(int j=k; j<k+win; ++j)
+      {
+        const long double re = slRe(xs[0][j]), im = slIm(xs[0][j]);
+        mr += re/win;
+        mi += im/win;
+        S[k] += re*re + im*im;
+      }
+      for(int j=k; j<k+win; ++j)
+      {
+        const long double dr = slRe(xs[0][j]) - mr;
+        const long double di = slIm(xs[0][j]) - mi;
+        v += dr*dr + di*di;
+      }
+      V[k] = removeMean ? v : S[k];
+      smax = std::max(smax, S[k]);
+    }
+    for(int len=1; len<=maxSpec; ++len)
     {
       for(int pos=0; pos<len+win-1; ++pos)
       {
-        for(int sv=0; sv<5; ++sv)
+        for(int sv=0; sv<10; ++sv)
         {
-          if(fpe == 1 && sv == 3) continue;
-          std::vector<TI> x(xs[0].begin(), xs[0].begin() + len+win-1);
-          slSet(x[pos], specials[sv]);
+          const int kind = kinds[sv%5];
+          if(fpe == 1 && sv%5 == 3) continue;
+          std::copy(xs[0].begin(), xs[0].begin() + len+win-1, buf.begin());
+          slSet(buf[pos], specials[sv%5]);
           std::fill(out.begin(), out.end(), nan);
-          runEvm(x.data(), len, win, out.data(), 1e-30f);
+          // out of place, then in place
+          float* const o = (sv < 5) ? out.data() :
+              reinterpret_cast<float*>(buf.data());
+          runEvm(buf.data(), len, win, o, 1e-30f);
           for(int k=0; k<len; ++k)
           {
             ++compared;
-            const float got = out[k];
-            if(k + win - 1 < pos) // before the first window that holds it
+            const float got = o[k];
+            if(k <= pos && k + win - 1 >= pos) // it is in the window
             {
-              // the exact value as above (noise: S/V is small)
-              long double mr = 0, mi = 0, s = 0, v = 0;
-              for(int j=k; j<k+win; ++j)
-              {
-                mr += slRe(x[j]); mi += slIm(x[j]);
-                s += static_cast<long double>(slRe(x[j]))*slRe(x[j]) +
-                     static_cast<long double>(slIm(x[j]))*slIm(x[j]);
-              }
-              mr /= win; mi /= win;
-              for(int j=k; j<k+win; ++j)
-              {
-                const long double dr = slRe(x[j]) - mr;
-                const long double di = slIm(x[j]) - mi;
-                v += dr*dr + di*di;
-              }
-              if(!removeMean) v = s;
-              // V = 0 up to the float |in|^2 rounding
-              else if(win == 1) continue;
-              // as above, V may be lost in the float |in|^2's rounding
-              const long double eV = (2*s + 3*v)*0x1p-24 + 0x1p-50*(k+win)*s;
-              if(eV >= 0.5L*v)
-              {
-                ++nlost;
-                long double lo = std::max(v + eV, 1e-30L);
-                if(invSqrt) lo = std::sqrt(lo);
-                if(bitsNan(got) || !(got*lo >= 1 - 0x1p-20))
-                  report("before a special value", win, len, pos, k, got,
-                         static_cast<double>(1/lo));
-                continue;
-              }
-              const double bound = invSqrt ?
-                  (s/v + 3)*0x1p-24 + 0x1p-51*(k+win)*s/v :
-                  (2*s/v + 3)*0x1p-24 + 0x1p-50*(k+win)*s/v;
-              const long double div = invSqrt ? std::sqrt(v) : v;
-              if(bitsNan(got) || !(std::fabs(static_cast<double>(got*div - 1))
-                                   <= bound))
-                report("before a special value", win, len, pos, k, got,
-                       static_cast<double>(1/div));
+              const bool zero = (kind == 2 || (kind == 1 && !removeMean));
+              if(zero ? !bitsZero(got) : !bitsNan(got))
+                report("NaN/INF/overflow in the window", win, len, pos, k,
+                       got, zero ? 0.0 : nan);
+              continue;
             }
-            // the overflowing value (or an infinity without the mean) is
-            // inside the window: |in|^2 is INF there and V or S is INF
-            else if((kinds[sv] == 2 || (kinds[sv] == 1 && !removeMean)) &&
-                    k <= pos)
+            if(removeMean && k > pos) // it was in the mean's sum
             {
-              if(!bitsZero(got))
-                report("INF |in|^2 in the window", win, len, pos, k, got, 0.0);
+              if(kind != 2 && !bitsNan(got))
+                report("after a NaN/INF", win, len, pos, k, got, nan);
+              continue;
             }
-            else if(!bitsNan(got))
-              report("after a NaN/INF/overflow", win, len, pos, k, got, nan);
+            const long double eV = S[k]*0x1p-41L +
+                0x1p-51L*(k+win)*std::sqrt(S[k]*smax);
+            if(slWrong(got, invSqrt, V[k], eV, 1e-30f, boundOf(win), worst))
+              report(k < pos ? "before a special value" :
+                     "after a special value", win, len, pos, k, got,
+                     static_cast<double>(1/(invSqrt ? std::sqrt(V[k]) : V[k])));
           }
         }
       }
@@ -3080,7 +3106,6 @@ static void checkSliding(const char* name, const bool invSqrt,
   if(!pass) ++gFailed;
   printf("  %-34s %s  [%ld values, worst %.3f of bound, zero windows exact",
          name, pass ? "PASS" : "FAIL", compared, worst);
-  if(nlost) printf(", %ld with V lost in rounding", nlost);
   if(nbad) printf(", %d wrong", nbad);
 #if defined(__unix__)
   if(nfault) printf(", %d faults", nfault);
