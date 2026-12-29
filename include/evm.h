@@ -2910,51 +2910,6 @@ namespace EVM
     return _mm256_blend_ps(out, _mm256_mul_ps(out, c4), 0xf0);
   }
 
-  // Returns the prefix sums of the lanes of a register of doubles (lane k gets
-  // the sum of lanes 0 to k), computed like expAvgSum without the
-  // coefficients: log2(lanes) steps that each add the register shifted up by
-  // 1, 2 (and 4) lanes with zeros shifted in.  The sliding window sums use
-  // these at the start of each block.
-  //    in = input register
-  //    EVM::prefixSumPd512 = sum of lanes 0 to k of in, in each lane k
-  __attribute__((__target__("avx512f"), __always_inline__))
-  inline __m512d prefixSumPd512(__m512d in)
-  {
-    // the empty asm hides the zero from the optimizer (see laneShift512)
-    __m512i zero = _mm512_setzero_si512();
-    __asm__("" : "+v"(zero));
-    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
-        _mm512_castpd_si512(in), zero, 7)));
-    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
-        _mm512_castpd_si512(in), zero, 6)));
-    return _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(
-        _mm512_castpd_si512(in), zero, 4)));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256d prefixSumPdAvx2(__m256d in)
-  {
-    // [v0,v0,v1,v2] with lane 0 then zeroed by the blend, and [0,0 | v0,v1]
-    in = _mm256_add_pd(in, _mm256_blend_pd(_mm256_permute4x64_pd(in, 0x90),
-        _mm256_setzero_pd(), 0x1));
-    return _mm256_add_pd(in, _mm256_permute2f128_pd(in, in, 0x08));
-  }
-  __attribute__((__target__("avx"), __always_inline__))
-  inline __m256d prefixSumPdAvx(__m256d in)
-  {
-    // AVX has no permute across the 128-bit halves but permute2f128: sh is in
-    // shifted up by a whole half ([0,0 | v0,v1], the low half from zero), and
-    // the shuffle takes [0,v0 | v1,v2] from sh and in.  The empty asm hides
-    // the zero from the optimizer: icpx otherwise inserts v0,v1 into whatever
-    // register it picks and blends the zero in later, and in an earlier
-    // version of the sliding window kernels it picked the running sum, which
-    // chained each register's prefix sums to the previous register's
-    __m256d zero = _mm256_setzero_pd();
-    __asm__("" : "+x"(zero));
-    const __m256d sh = _mm256_permute2f128_pd(in, zero, 0x02);
-    in = _mm256_add_pd(in, _mm256_shuffle_pd(sh, in, 0x4));
-    return _mm256_add_pd(in, _mm256_permute2f128_pd(in, zero, 0x02));
-  }
-
   // Helpers for the sliding window normalizations.  Each kernel computes its
   // outputs in blocks of (about) win outputs.  Every window of a block contains
   // one common element, the pivot, and is split there into the elements before
@@ -2965,11 +2920,13 @@ namespace EVM
   //    out[1]:          in[1] + in[2]  |  in[3] + in[4]
   //    out[2]:                  in[2]  |  in[3] + in[4] + in[5]
   //    out[3]:                         |  in[3] + in[4] + in[5] + in[6]
-  // The next block's pivot is in[7].  The suffix sums of a block are kept in a
-  // work buffer of win values.  No |in|^2 is ever subtracted: a running sum
-  // that adds the element entering the window and subtracts the one leaving it
-  // has to round when high-power data is next to much weaker data, and what it
-  // rounds off stays in the sum after the high-power data has left the window.
+  // The next block's pivot is in[7]: the pivot is always the next element to
+  // enter the window when a block starts.  The suffix sums of a block are kept
+  // in a work buffer of win values.  No |in|^2 is ever subtracted: a running
+  // sum that adds the element entering the window and subtracts the one leaving
+  // it has to round when high-power data is next to much weaker data, and what
+  // it rounds off stays in the sum after the high-power data has left the
+  // window.
 
   // Longest window whose work buffer is on the stack
   constexpr int SLIDING_STACK = 1024;
@@ -3246,32 +3203,6 @@ namespace EVM
     return sum2;
   }
 
-  // Returns the suffix sums of the lanes of a register, lane k gets the sum of
-  // lane k to the last lane (see prefixSumPd512 for prefix sums)
-  //    in = input register
-  //    EVM::slideSuffix512, slideSuffixAvx = suffix sums
-  __attribute__((__target__("avx512f"), __always_inline__))
-  inline __m512d slideSuffix512(__m512d in)
-  {
-    // the empty asm hides the zero from the optimizer (see laneShift512)
-    __m512i zero = _mm512_setzero_si512();
-    __asm__("" : "+v"(zero));
-    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(zero,
-        _mm512_castpd_si512(in), 1)));
-    in = _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(zero,
-        _mm512_castpd_si512(in), 2)));
-    return _mm512_add_pd(in, _mm512_castsi512_pd(_mm512_alignr_epi64(zero,
-        _mm512_castpd_si512(in), 4)));
-  }
-  __attribute__((__target__("avx"), __always_inline__))
-  inline __m256d slideSuffixAvx(__m256d in)
-  {
-    // [lanes 2,3 | 0,0], then [lanes 1,2 | 3,0]
-    const __m256d half = _mm256_permute2f128_pd(in, in, 0x81);
-    in = _mm256_add_pd(in, _mm256_shuffle_pd(in, half, 0x5));
-    return _mm256_add_pd(in, _mm256_permute2f128_pd(in, in, 0x81));
-  }
-
   // Returns the sum of all lanes, in every lane (of all the complex elements,
   // in every complex element, for T = complex<float>)
   //    T = type of the elements, complex<float> or float
@@ -3346,21 +3277,23 @@ namespace EVM
   // boundary, and are put together from the two registers around it: loading
   // them from there would be slow, since they were stored just before and a
   // load that spans two recent stores has to wait for both to reach the cache.
-  // Two registers are done per step, so that each step waits for one add and
-  // not two.
+  // The block's last register is joined with the one after it, which isn't in
+  // work yet: next is what that register would hold if all the elements from
+  // the pivot on were zeros.  Two registers are done per step, so that each
+  // step waits for one add and not two.
   //    REM = win%4 (AVX2 and AVX)
   //    work = sums over the last 8 (4) values, replaced by suffix sums
   //    pos = offset in work of the block's last register
   //    join = permute index for win%8, lanes 8-win%8 to 15-win%8 of two
   //        registers (AVX512)
-  //    sums = suffix sums of the block's last register
+  //    next = sums over the last 8 (4) values for the register of elements
+  //        that starts at the pivot, with zeros in place of those elements
   __attribute__((__target__("avx512f"), __always_inline__))
   inline void slideBackward512(double * const work, int pos,
-      const __m512i join, __m512d sums)
+      const __m512i join, __m512d next)
   {
-    __m512d next = _mm512_load_pd(&work[pos]);
-    _mm512_store_pd(&work[pos], sums);
-    for(pos-=8; pos>=8; pos-=16)
+    __m512d sums = _mm512_permutex2var_pd(next, join, _mm512_setzero_pd());
+    for(; pos>=8; pos-=16)
     {
       const __m512d cur = _mm512_load_pd(&work[pos]);
       const __m512d before = _mm512_load_pd(&work[pos-8]);
@@ -3380,11 +3313,11 @@ namespace EVM
   }
   template<int REM>
   __attribute__((__target__("avx2"), __always_inline__))
-  inline void slideBackwardAvx2(double * const work, int pos, __m256d sums)
+  inline void slideBackwardAvx2(double * const work, int pos, __m256d next)
   {
-    __m256d next = slideTurnAvx2<REM>(_mm256_load_pd(&work[pos]));
-    _mm256_store_pd(&work[pos], sums);
-    for(pos-=4; pos>=4; pos-=8)
+    next = slideTurnAvx2<REM>(next);
+    __m256d sums = slideJoinAvx2<REM>(next, _mm256_setzero_pd());
+    for(; pos>=4; pos-=8)
     {
       const __m256d cur = slideTurnAvx2<REM>(
           _mm256_load_pd(&work[pos]));
@@ -3406,11 +3339,10 @@ namespace EVM
   }
   template<int REM>
   __attribute__((__target__("avx"), __always_inline__))
-  inline void slideBackwardAvx(double * const work, int pos, __m256d sums)
+  inline void slideBackwardAvx(double * const work, int pos, __m256d next)
   {
-    __m256d next = _mm256_load_pd(&work[pos]);
-    _mm256_store_pd(&work[pos], sums);
-    for(pos-=4; pos>=4; pos-=8)
+    __m256d sums = slideJoinAvx<REM>(next, _mm256_setzero_pd());
+    for(; pos>=4; pos-=8)
     {
       const __m256d cur = _mm256_load_pd(&work[pos]);
       const __m256d before = _mm256_load_pd(&work[pos-4]);
@@ -3660,10 +3592,9 @@ namespace EVM
         _mm512_castps_si512(prev), 16-COUNT));
   }
 
-  // Rotates the lanes of a register (AVX2)
+  // Rotates the lanes of a register up (toward the last lane) by 1 or 2 (AVX2)
   //    in = register to rotate
-  //    EVM::slideRotUp1, slideRotUp2, slideRotDown1, slideRotDown2 = in with
-  //        each lane moved up (toward the last lane) or down by 1 or 2
+  //    EVM::slideRotUp1, slideRotUp2 = rotated register
   __attribute__((__target__("avx2"), __always_inline__))
   inline __m256 slideRotUp1(const __m256 in)
   {
@@ -3673,16 +3604,6 @@ namespace EVM
   inline __m256 slideRotUp2(const __m256 in)
   {
     return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(in), 0x93));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256 slideRotDown1(const __m256 in)
-  {
-    return _mm256_permutevar8x32_ps(in, _mm256_setr_epi32(1,2,3,4,5,6,7,0));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256 slideRotDown2(const __m256 in)
-  {
-    return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(in), 0x39));
   }
 
   // Same as slideLast for floats: the sum of the last 16 (AVX512) or 8 (AVX2)
@@ -3725,59 +3646,6 @@ namespace EVM
     return sum8;
   }
 
-  // Prefix and suffix sums of the lanes of a register, and the sum of all of
-  // them in every lane: lane k gets the sum of lanes 0 to k, of lane k to the
-  // last lane, or of all lanes
-  //    in = input register
-  //    EVM::slidePrefixPs512, slidePrefixPsAvx2 = prefix sums
-  //    EVM::slideSuffixPs512, slideSuffixPsAvx2 = suffix sums
-  //    EVM::slideTotalPsAvx2 = sum of the lanes
-  __attribute__((__target__("avx512f"), __always_inline__))
-  inline __m512 slidePrefixPs512(__m512 in)
-  {
-    // the empty asm hides the zero from the optimizer (see laneShift512)
-    __m512 zero = _mm512_setzero_ps();
-    __asm__("" : "+v"(zero));
-    in = _mm512_add_ps(in, slideShiftPs512<1>(zero, in));
-    in = _mm512_add_ps(in, slideShiftPs512<2>(zero, in));
-    in = _mm512_add_ps(in, slideShiftPs512<4>(zero, in));
-    return _mm512_add_ps(in, slideShiftPs512<8>(zero, in));
-  }
-  __attribute__((__target__("avx512f"), __always_inline__))
-  inline __m512 slideSuffixPs512(__m512 in)
-  {
-    // a shift down by k lanes is a shift up by 16-k with the zero after in
-    __m512 zero = _mm512_setzero_ps();
-    __asm__("" : "+v"(zero));
-    in = _mm512_add_ps(in, slideShiftPs512<15>(in, zero));
-    in = _mm512_add_ps(in, slideShiftPs512<14>(in, zero));
-    in = _mm512_add_ps(in, slideShiftPs512<12>(in, zero));
-    return _mm512_add_ps(in, slideShiftPs512<8>(in, zero));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256 slidePrefixPsAvx2(__m256 in)
-  {
-    const __m256 zero = _mm256_setzero_ps();
-    in = _mm256_add_ps(in, _mm256_blend_ps(slideRotUp1(in), zero, 0x01));
-    in = _mm256_add_ps(in, _mm256_blend_ps(slideRotUp2(in), zero, 0x03));
-    return _mm256_add_ps(in, _mm256_permute2f128_ps(in, in, 0x08));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256 slideSuffixPsAvx2(__m256 in)
-  {
-    const __m256 zero = _mm256_setzero_ps();
-    in = _mm256_add_ps(in, _mm256_blend_ps(slideRotDown1(in), zero, 0x80));
-    in = _mm256_add_ps(in, _mm256_blend_ps(slideRotDown2(in), zero, 0xc0));
-    return _mm256_add_ps(in, _mm256_permute2f128_ps(in, in, 0x81));
-  }
-  __attribute__((__target__("avx2"), __always_inline__))
-  inline __m256 slideTotalPsAvx2(__m256 in)
-  {
-    in = _mm256_add_ps(in, _mm256_permute2f128_ps(in, in, 0x01));
-    in = _mm256_add_ps(in, _mm256_permute_ps(in, 0x4e));
-    return _mm256_add_ps(in, _mm256_permute_ps(in, 0xb1));
-  }
-
   // Takes each lane from one of two registers (blendv takes 2 to 3 uops, and
   // GCC can turn it into a branch per element)
   //    select = mask, all ones in the lanes to take from in1
@@ -3799,14 +3667,14 @@ namespace EVM
   //    rotate = permute index that moves the last win%8 lanes of a register
   //        to the front (AVX2)
   //    select = mask of the first win%8 lanes (AVX2)
-  //    sums = suffix sums of the block's last register
+  //    next = sums over the last 16 (8) values for the register of elements
+  //        that starts at the pivot, with zeros in place of those elements
   __attribute__((__target__("avx512f"), __always_inline__))
   inline void slideBackwardPs512(float * const work, int pos,
-      const __m512i join, __m512 sums)
+      const __m512i join, __m512 next)
   {
-    __m512 next = _mm512_load_ps(&work[pos]);
-    _mm512_store_ps(&work[pos], sums);
-    for(pos-=16; pos>=16; pos-=32)
+    __m512 sums = _mm512_permutex2var_ps(next, join, _mm512_setzero_ps());
+    for(; pos>=16; pos-=32)
     {
       const __m512 cur = _mm512_load_ps(&work[pos]);
       const __m512 before = _mm512_load_ps(&work[pos-16]);
@@ -3826,12 +3694,11 @@ namespace EVM
   }
   __attribute__((__target__("avx2"), __always_inline__))
   inline void slideBackwardPsAvx2(float * const work, int pos,
-      const __m256i rotate, const __m256 select, __m256 sums)
+      const __m256i rotate, const __m256 select, __m256 next)
   {
-    __m256 next = _mm256_permutevar8x32_ps(_mm256_load_ps(&work[pos]),
-        rotate);
-    _mm256_store_ps(&work[pos], sums);
-    for(pos-=8; pos>=8; pos-=16)
+    next = _mm256_permutevar8x32_ps(next, rotate);
+    __m256 sums = _mm256_and_ps(select, next);
+    for(; pos>=8; pos-=16)
     {
       const __m256 cur = _mm256_permutevar8x32_ps(
           _mm256_load_ps(&work[pos]), rotate);
@@ -3852,7 +3719,12 @@ namespace EVM
     }
   }
 
-  // Same as slideInv for a register of floats
+  // Same as slideInv for a register of floats.  On AVX512 the inverse square
+  // root is an approximation and a Newton-Raphson step, r + r/2*(1-den*r*r):
+  // a square root and a divide of a whole register take longer than the sums.
+  // The step's error is well within what slideInvBiasPs allows for.  Where den
+  // is 0 or INF the error term is NaN and r is already the answer: min_ps
+  // returns its second operand there, which leaves r as it is.
   //    INV_SQRT = true for the inverse square root
   //    var = V for each output
   //    ep = eps in every lane
@@ -3863,9 +3735,18 @@ namespace EVM
   inline __m512 slideInvPs512(const __m512 var, const __m512 ep,
       const __m512 scale)
   {
-    __m512 den = _mm512_max_ps(ep, var);
-    if constexpr (INV_SQRT) den = _mm512_sqrt_ps(den);
-    return _mm512_div_ps(scale, den);
+    const __m512 den = _mm512_max_ps(ep, var);
+    if constexpr (INV_SQRT)
+    {
+      const __m512 one = _mm512_set1_ps(1.0f);
+      const __m512 inv = _mm512_rsqrt14_ps(den);
+      const __m512 err = _mm512_min_ps(_mm512_fnmadd_ps(_mm512_mul_ps(den,
+          inv), inv, one), one);
+      const __m512 out = _mm512_mul_ps(inv, scale);
+      return _mm512_fmadd_ps(_mm512_mul_ps(out, _mm512_set1_ps(0.5f)), err,
+          out);
+    }
+    else return _mm512_div_ps(scale, den);
   }
   template<bool INV_SQRT>
   __attribute__((__target__("avx2"), __always_inline__))
@@ -42414,7 +42295,6 @@ namespace EVM
   //    eps = small value to compare with V before the inverse
   // Each SIMD kernel has a Step function, which computes one register of
   // outputs:
-  //    FIRST = true for the first register of a block
   //    in, win, out = as above
   //    idx = index of the first output
   //    num = number of outputs (a full register but for the last ones)
@@ -42524,7 +42404,7 @@ namespace EVM
   };
 
   // AVX512, mean removed
-  template<bool FIRST, bool INV_SQRT, class T>
+  template<bool INV_SQRT, class T>
   __attribute__((__target__("avx512f"), __always_inline__))
   inline void slideVarStep512(T const * const in, const int idx,
       const int win, const int num, double * const work, float * const out,
@@ -42533,11 +42413,9 @@ namespace EVM
     __m512d inLo, inHi; // elements that enter the window
     if(num==8) slideLoad512(in, idx+win-1, inLo, inHi);
     else slideLoadPart512(in, idx+win-1, 0, num, inLo, inHi);
-    const __m512d magSq = slideMagSq512<T>(inLo, inHi);
-    const __m512d last8 = slideLast512(magSq, state.prev1, state.prev2,
-        state.prev4);
-    state.prefix = _mm512_add_pd(state.prefix, FIRST ? prefixSumPd512(magSq) :
-        last8);
+    const __m512d last8 = slideLast512(slideMagSq512<T>(inLo, inHi),
+        state.prev1, state.prev2, state.prev4);
+    state.prefix = _mm512_add_pd(state.prefix, last8);
     __m512d sumSq = _mm512_add_pd(state.prefix, _mm512_load_pd(work));
     // always whole registers in the same place, so that a load never waits for
     // a store that only covers part of it
@@ -42572,13 +42450,14 @@ namespace EVM
     const int rem = win-block;
     alignas(64) double local[SLIDING_STACK];
     double * const work = slideAlloc(local, win);
-    // the last rem lanes, and the permute that joins the last rem lanes of a
-    // register with the first ones of the next
-    const __mmask8 lastRem = static_cast<__mmask8>(slideMask512(8-rem, 8));
+    // the permute that joins the last rem lanes of a register with the first
+    // ones of the next
     const __m512i join = _mm512_add_epi64(_mm512_set1_epi64(8-rem),
         _mm512_setr_epi64(0,1,2,3,4,5,6,7));
+    __m512d zero = _mm512_setzero_pd();
+    __asm__("" : "+v"(zero)); // hides it from the optimizer (see laneShift512)
     slideState512 state;
-    state.prev1 = state.prev2 = state.prev4 = _mm512_setzero_pd();
+    state.prev1 = state.prev2 = state.prev4 = zero;
     state.meanPrev1 = state.meanPrev2 = _mm512_setzero_pd();
     state.meanPrev4 = state.mean = _mm512_setzero_pd();
     state.rwin = _mm512_set1_pd(SLIDING_MEAN_BIAS/win);
@@ -42601,39 +42480,41 @@ namespace EVM
     slideLoadPart512(in, -1, 1, 8, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
-      // suffix sums of the block, whose pivot is in[idx+block-1]: the last
-      // register has the elements up to the pivot (not included), so its last
-      // lane is 0, then going backward
-      slideLoad512(in, idx+block-8, inLo, inHi);
-      slideBackward512(work, block-8, join, slideSuffix512(
-          _mm512_maskz_mov_pd(0x7f, slideMagSq512<T>(inLo, inHi))));
-      // the last rem elements that entered before the block are the pivot and
-      // the ones after it
-      state.prefix = slideTotal512<float>(_mm512_maskz_mov_pd(lastRem,
-          state.prev1));
-      slideVarStep512<true, INV_SQRT>(in, idx, win, std::min(len-idx, 8),
-          work, out, state);
-      idx += 8;
-      int pos = 8;
-      const int last = std::min(block, 8+((len-idx) & ~7));
+      // The block's pivot, in[idx+win-1], enters next.  carry has the next
+      // register's sums over the last 8 values with zeros in place of the pivot
+      // and the elements after it, so only what the elements before the pivot
+      // add to them.  For example with win = 8 and x = |in[idx]|^2 and so on:
+      //    carry = [x0+...+x6, x1+...+x6, ..., x5+x6, x6, 0]
+      // which are the suffix sums.  With longer windows they start from there.
+      const __m512d carry = slideLast512(zero, state.prev1, state.prev2,
+          state.prev4);
+      slideBackward512(work, block-8, join, carry);
+      // The prefix sums start at the pivot.  Nothing before it is left in what
+      // slideLast512 kept, since it was just given a register of zeros.
+      state.prefix = zero;
+      int pos = 0;
+      const int last = std::min(block, (len-idx) & ~7);
       for(; pos<last; pos+=8, idx+=8)
       {
-        slideVarStep512<false, INV_SQRT>(in, idx, win, 8, &work[pos], out,
+        slideVarStep512<INV_SQRT>(in, idx, win, 8, &work[pos], out,
             state);
       }
       if(pos<block && idx<len) // the remaining outputs (fewer than 8)
       {
-        slideVarStep512<false, INV_SQRT>(in, idx, win, len-idx, &work[pos],
+        slideVarStep512<INV_SQRT>(in, idx, win, len-idx, &work[pos],
             out, state);
         break;
       }
+      // The first register of sums stored for the next block started at the
+      // pivot too: add the elements before it
+      _mm512_store_pd(work, _mm512_add_pd(_mm512_load_pd(work), carry));
     }
     slideFree(work, local);
     return;
   }
 
   // AVX2, mean removed (see slideVar512 for the comments)
-  template<bool FIRST, bool INV_SQRT, class T>
+  template<bool INV_SQRT, class T>
   __attribute__((__target__("avx2,fma"), __always_inline__))
   inline void slideVarStepAvx2(T const * const in, const int idx,
       const int win, const int num, double * const work, float * const out,
@@ -42642,10 +42523,9 @@ namespace EVM
     __m256d inLo, inHi; // elements that enter the window
     if(num==4) slideLoadAvx(in, idx+win-1, inLo, inHi);
     else slideLoadPartAvx(in, idx+win-1, 0, num, inLo, inHi);
-    const __m256d magSq = slideMagSqAvx2<T>(inLo, inHi);
-    const __m256d last4 = slideLastAvx2(magSq, state.prev1, state.prev2);
-    state.prefix = _mm256_add_pd(state.prefix, FIRST ? prefixSumPdAvx2(magSq) :
-        last4);
+    const __m256d last4 = slideLastAvx2(slideMagSqAvx2<T>(inLo, inHi),
+        state.prev1, state.prev2);
+    state.prefix = _mm256_add_pd(state.prefix, last4);
     __m256d sumSq = _mm256_add_pd(state.prefix, _mm256_load_pd(work));
     _mm256_store_pd(work, last4);
     sumSq = _mm256_fnmadd_pd(slideMeanSqAvx2<T>(inLo, inHi, state.outLo,
@@ -42676,9 +42556,6 @@ namespace EVM
     const int rem = win-block;
     alignas(64) double local[SLIDING_STACK];
     double * const work = slideAlloc(local, win);
-    // the last rem lanes, in slideLastAvx2's order (rotated up by a lane)
-    const __m256d lastRem = _mm256_permute4x64_pd(_mm256_castsi256_pd(
-        slideMaskAvx(8-2*rem, 8)), 0x93);
     slideStateAvx state;
     state.prev1 = state.prev2 = _mm256_setzero_pd();
     state.meanPrev1 = state.meanPrev2 = _mm256_setzero_pd();
@@ -42701,43 +42578,38 @@ namespace EVM
     slideLoadPartAvx(in, -1, 1, 4, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
-      // suffix sums of the block, then the pivot and the elements after it
-      // that entered before the block
-      slideLoadAvx(in, idx+block-4, inLo, inHi);
-      const __m256d suffix = slideSuffixAvx(_mm256_blend_pd(
-          slideMagSqAvx2<T>(inLo, inHi), _mm256_setzero_pd(), 0x8));
+      // suffix sums of the block, then the prefix sums start at the pivot
+      const __m256d carry = slideLastAvx2(_mm256_setzero_pd(), state.prev1,
+          state.prev2);
       switch(rem)
       {
-        case 0: slideBackwardAvx2<0>(work, block-4, suffix); break;
-        case 1: slideBackwardAvx2<1>(work, block-4, suffix); break;
-        case 2: slideBackwardAvx2<2>(work, block-4, suffix); break;
-        default: slideBackwardAvx2<3>(work, block-4, suffix); break;
+        case 0: slideBackwardAvx2<0>(work, block-4, carry); break;
+        case 1: slideBackwardAvx2<1>(work, block-4, carry); break;
+        case 2: slideBackwardAvx2<2>(work, block-4, carry); break;
+        default: slideBackwardAvx2<3>(work, block-4, carry); break;
       }
-      state.prefix = slideTotalAvx<float>(_mm256_and_pd(lastRem,
-          state.prev1));
-      slideVarStepAvx2<true, INV_SQRT>(in, idx, win,
-          std::min(len-idx, 4), work, out, state);
-      idx += 4;
-      int pos = 4;
-      const int last = std::min(block, 4+((len-idx) & ~3));
+      state.prefix = _mm256_setzero_pd();
+      int pos = 0;
+      const int last = std::min(block, (len-idx) & ~3);
       for(; pos<last; pos+=4, idx+=4)
       {
-        slideVarStepAvx2<false, INV_SQRT>(in, idx, win, 4,
+        slideVarStepAvx2<INV_SQRT>(in, idx, win, 4,
             &work[pos], out, state);
       }
       if(pos<block && idx<len) // the remaining outputs (fewer than 4)
       {
-        slideVarStepAvx2<false, INV_SQRT>(in, idx, win, len-idx,
+        slideVarStepAvx2<INV_SQRT>(in, idx, win, len-idx,
             &work[pos], out, state);
         break;
       }
+      _mm256_store_pd(work, _mm256_add_pd(_mm256_load_pd(work), carry));
     }
     slideFree(work, local);
     return;
   }
 
   // AVX, with or without the mean removed (see slideVar512 for the comments)
-  template<bool FIRST, bool MEAN, bool INV_SQRT, class T>
+  template<bool MEAN, bool INV_SQRT, class T>
   __attribute__((__target__("avx"), __always_inline__))
   inline void slideKernelStepAvx(T const * const in, const int idx,
       const int win, const int num, double * const work, float * const out,
@@ -42746,10 +42618,9 @@ namespace EVM
     __m256d inLo, inHi; // elements that enter the window
     if(num==4) slideLoadAvx(in, idx+win-1, inLo, inHi);
     else slideLoadPartAvx(in, idx+win-1, 0, num, inLo, inHi);
-    const __m256d magSq = slideMagSqAvx<T>(inLo, inHi);
-    const __m256d last4 = slideLastAvx(magSq, state.prev1, state.prev2);
-    state.prefix = _mm256_add_pd(state.prefix, FIRST ? prefixSumPdAvx(magSq) :
-        last4);
+    const __m256d last4 = slideLastAvx(slideMagSqAvx<T>(inLo, inHi),
+        state.prev1, state.prev2);
+    state.prefix = _mm256_add_pd(state.prefix, last4);
     __m256d sumSq = _mm256_add_pd(state.prefix, _mm256_load_pd(work));
     _mm256_store_pd(work, last4);
     if constexpr (MEAN)
@@ -42783,8 +42654,6 @@ namespace EVM
     const int rem = win-block;
     alignas(64) double local[SLIDING_STACK];
     double * const work = slideAlloc(local, win);
-    // the last rem lanes
-    const __m256d lastRem = _mm256_castsi256_pd(slideMaskAvx(8-2*rem, 8));
     slideStateAvx state;
     state.prev1 = state.prev2 = _mm256_setzero_pd();
     state.meanPrev1 = state.meanPrev2 = _mm256_setzero_pd();
@@ -42807,43 +42676,38 @@ namespace EVM
     slideLoadPartAvx(in, -1, 1, 4, state.outLo, state.outHi);
     for(int idx=0; idx<len; )
     {
-      // suffix sums of the block, then the pivot and the elements after it
-      // that entered before the block
-      slideLoadAvx(in, idx+block-4, inLo, inHi);
-      const __m256d suffix = slideSuffixAvx(_mm256_blend_pd(
-          slideMagSqAvx<T>(inLo, inHi), _mm256_setzero_pd(), 0x8));
+      // suffix sums of the block, then the prefix sums start at the pivot
+      const __m256d carry = slideLastAvx(_mm256_setzero_pd(), state.prev1,
+          state.prev2);
       switch(rem)
       {
-        case 0: slideBackwardAvx<0>(work, block-4, suffix); break;
-        case 1: slideBackwardAvx<1>(work, block-4, suffix); break;
-        case 2: slideBackwardAvx<2>(work, block-4, suffix); break;
-        default: slideBackwardAvx<3>(work, block-4, suffix); break;
+        case 0: slideBackwardAvx<0>(work, block-4, carry); break;
+        case 1: slideBackwardAvx<1>(work, block-4, carry); break;
+        case 2: slideBackwardAvx<2>(work, block-4, carry); break;
+        default: slideBackwardAvx<3>(work, block-4, carry); break;
       }
-      state.prefix = slideTotalAvx<float>(_mm256_and_pd(lastRem,
-          state.prev1));
-      slideKernelStepAvx<true, MEAN, INV_SQRT>(in, idx, win,
-          std::min(len-idx, 4), work, out, state);
-      idx += 4;
-      int pos = 4;
-      const int last = std::min(block, 4+((len-idx) & ~3));
+      state.prefix = _mm256_setzero_pd();
+      int pos = 0;
+      const int last = std::min(block, (len-idx) & ~3);
       for(; pos<last; pos+=4, idx+=4)
       {
-        slideKernelStepAvx<false, MEAN, INV_SQRT>(in, idx, win, 4,
+        slideKernelStepAvx<MEAN, INV_SQRT>(in, idx, win, 4,
             &work[pos], out, state);
       }
       if(pos<block && idx<len) // the remaining outputs (fewer than 4)
       {
-        slideKernelStepAvx<false, MEAN, INV_SQRT>(in, idx, win, len-idx,
+        slideKernelStepAvx<MEAN, INV_SQRT>(in, idx, win, len-idx,
             &work[pos], out, state);
         break;
       }
+      _mm256_store_pd(work, _mm256_add_pd(_mm256_load_pd(work), carry));
     }
     slideFree(work, local);
     return;
   }
 
   // AVX512, mean not removed (see slideVar512 for the comments)
-  template<bool FIRST, bool INV_SQRT, class T>
+  template<bool INV_SQRT, class T>
   __attribute__((__target__("avx512f"), __always_inline__))
   inline void slideNormSqStep512(T const * const in, const int idx,
       const int win, const int num, float * const work, float * const out,
@@ -42853,8 +42717,7 @@ namespace EVM
         slideMagSqPartPs512(in, idx+win-1, 0, num);
     const __m512 last16 = slideLastPs512(magSq, state.prev1, state.prev2,
         state.prev4, state.prev8);
-    state.prefix = _mm512_add_ps(state.prefix, FIRST ?
-        slidePrefixPs512(magSq) : last16);
+    state.prefix = _mm512_add_ps(state.prefix, last16);
     const __m512 inv = slideInvPs512<INV_SQRT>(_mm512_add_ps(state.prefix,
         _mm512_load_ps(work)), state.ep, state.scale);
     _mm512_store_ps(work, last16);
@@ -42876,12 +42739,12 @@ namespace EVM
     const int rem = win-block;
     alignas(64) float local[SLIDING_STACK];
     float * const work = slideAlloc(local, win);
-    const __mmask16 lastRem = slideMask512(16-rem, 16);
     const __m512i join = _mm512_add_epi32(_mm512_set1_epi32(16-rem),
         _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+    __m512 zero = _mm512_setzero_ps();
+    __asm__("" : "+v"(zero)); // hides it from the optimizer (see laneShift512)
     slideStatePs512 state;
-    state.prev1 = state.prev2 = _mm512_setzero_ps();
-    state.prev4 = state.prev8 = _mm512_setzero_ps();
+    state.prev1 = state.prev2 = state.prev4 = state.prev8 = zero;
     state.ep = _mm512_set1_ps(eps);
     state.scale = _mm512_set1_ps(slideInvBiasPs(win));
     // the first window but its last element
@@ -42895,35 +42758,32 @@ namespace EVM
     }
     for(int idx=0; idx<len; )
     {
-      // suffix sums of the block, then the pivot and the elements after it
-      // that entered before the block
-      slideBackwardPs512(work, block-16, join, slideSuffixPs512(
-          _mm512_maskz_mov_ps(0x7fff, slideMagSqPs512(in, idx+block-16))));
-      state.prefix = _mm512_set1_ps(_mm512_reduce_add_ps(
-          _mm512_maskz_mov_ps(lastRem, state.prev1)));
-      slideNormSqStep512<true, INV_SQRT>(in, idx, win, std::min(len-idx, 16),
-          work, out, state);
-      idx += 16;
-      int pos = 16;
-      const int last = std::min(block, 16+((len-idx) & ~15));
+      // suffix sums of the block, then the prefix sums start at the pivot
+      const __m512 carry = slideLastPs512(zero, state.prev1, state.prev2,
+          state.prev4, state.prev8);
+      slideBackwardPs512(work, block-16, join, carry);
+      state.prefix = zero;
+      int pos = 0;
+      const int last = std::min(block, (len-idx) & ~15);
       for(; pos<last; pos+=16, idx+=16)
       {
-        slideNormSqStep512<false, INV_SQRT>(in, idx, win, 16, &work[pos], out,
+        slideNormSqStep512<INV_SQRT>(in, idx, win, 16, &work[pos], out,
             state);
       }
       if(pos<block && idx<len) // the remaining outputs (fewer than 16)
       {
-        slideNormSqStep512<false, INV_SQRT>(in, idx, win, len-idx, &work[pos],
+        slideNormSqStep512<INV_SQRT>(in, idx, win, len-idx, &work[pos],
             out, state);
         break;
       }
+      _mm512_store_ps(work, _mm512_add_ps(_mm512_load_ps(work), carry));
     }
     slideFree(work, local);
     return;
   }
 
   // AVX2, mean not removed (see slideVar512 for the comments)
-  template<bool FIRST, bool INV_SQRT, class T>
+  template<bool INV_SQRT, class T>
   __attribute__((__target__("avx2,fma"), __always_inline__))
   inline void slideNormSqStepAvx2(T const * const in, const int idx,
       const int win, const int num, float * const work, float * const out,
@@ -42933,8 +42793,7 @@ namespace EVM
         slideMagSqPartPsAvx2(in, idx+win-1, 0, num);
     const __m256 last8 = slideLastPsAvx2(magSq, state.prev1, state.prev2,
         state.prev4);
-    state.prefix = _mm256_add_ps(state.prefix, FIRST ?
-        slidePrefixPsAvx2(magSq) : last8);
+    state.prefix = _mm256_add_ps(state.prefix, last8);
     const __m256 inv = slideInvPsAvx2<INV_SQRT>(_mm256_add_ps(state.prefix,
         _mm256_load_ps(work)), state.ep, state.scale);
     _mm256_store_ps(work, last8);
@@ -42956,9 +42815,6 @@ namespace EVM
     const int rem = win-block;
     alignas(64) float local[SLIDING_STACK];
     float * const work = slideAlloc(local, win);
-    // the last rem lanes, in slideLastPsAvx2's order (rotated up by a lane)
-    const __m256 lastRem = slideRotUp1(_mm256_castsi256_ps(
-        slideMaskAvx(8-rem, 8)));
     // to join the last rem lanes of a register with the first ones of the next
     const __m256 firstRem = _mm256_castsi256_ps(slideMaskAvx(0, rem));
     const __m256i rotate = _mm256_and_si256(_mm256_add_epi32(
@@ -42978,28 +42834,25 @@ namespace EVM
     }
     for(int idx=0; idx<len; )
     {
-      // suffix sums of the block, then the pivot and the elements after it
-      // that entered before the block
-      slideBackwardPsAvx2(work, block-8, rotate, firstRem, slideSuffixPsAvx2(
-          _mm256_blend_ps(slideMagSqPsAvx2(in, idx+block-8),
-          _mm256_setzero_ps(), 0x80)));
-      state.prefix = slideTotalPsAvx2(_mm256_and_ps(lastRem, state.prev1));
-      slideNormSqStepAvx2<true, INV_SQRT>(in, idx, win, std::min(len-idx, 8),
-          work, out, state);
-      idx += 8;
-      int pos = 8;
-      const int last = std::min(block, 8+((len-idx) & ~7));
+      // suffix sums of the block, then the prefix sums start at the pivot
+      const __m256 carry = slideLastPsAvx2(_mm256_setzero_ps(), state.prev1,
+          state.prev2, state.prev4);
+      slideBackwardPsAvx2(work, block-8, rotate, firstRem, carry);
+      state.prefix = _mm256_setzero_ps();
+      int pos = 0;
+      const int last = std::min(block, (len-idx) & ~7);
       for(; pos<last; pos+=8, idx+=8)
       {
-        slideNormSqStepAvx2<false, INV_SQRT>(in, idx, win, 8, &work[pos], out,
+        slideNormSqStepAvx2<INV_SQRT>(in, idx, win, 8, &work[pos], out,
             state);
       }
       if(pos<block && idx<len) // the remaining outputs (fewer than 8)
       {
-        slideNormSqStepAvx2<false, INV_SQRT>(in, idx, win, len-idx,
+        slideNormSqStepAvx2<INV_SQRT>(in, idx, win, len-idx,
             &work[pos], out, state);
         break;
       }
+      _mm256_store_ps(work, _mm256_add_ps(_mm256_load_ps(work), carry));
     }
     slideFree(work, local);
     return;

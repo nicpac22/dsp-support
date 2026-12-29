@@ -2684,7 +2684,9 @@ static void checkFirst(const char* name, const bool greater, FEVM runEvm)
 // running sum of |in|^2 fails: the bursts leave a rounding error in it that is
 // not small next to the noise.  An all-zero window must give exactly the
 // biased 1/eps (1/sqrt(eps) with invSqrt, a square root and a divide each
-// rounded once, as the functions compute it; bit test).
+// rounded once, as the functions compute it; bit test), except on AVX512 with
+// invSqrt and float sums, where an approximation and a Newton-Raphson step may
+// differ from that by up to 2 units in the last place.
 // Each data set runs for windows 1 to 500, and one longer than SLIDING_STACK
 // (work buffer from the heap), and every length up to 40 (every remainder for
 // 4-, 8- and 16-output registers) plus longer ones, the last longer than any
@@ -2954,7 +2956,9 @@ static void checkSliding(const char* name, const bool invSqrt,
               if(zero[p])
               {
                 const float want = slInvF(st.eps, invSqrt, biasOf(win));
-                if(floatBits(got) != floatBits(want))
+                const bool nr = invSqrt && floatWin == 16 && win >= floatWin;
+                if(nr ? !(std::fabs(got - want) <= 0x1p-22f*want) :
+                    floatBits(got) != floatBits(want))
                   report(st.name, win, len, off, k, got, want);
                 continue;
               }
